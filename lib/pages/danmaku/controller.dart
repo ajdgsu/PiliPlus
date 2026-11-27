@@ -29,12 +29,10 @@ class PlDanmakuController {
   final Map<int, List<DanmakuElem>> _dmSegMap = HashMap();
   // 已请求的段落标记
   late final Set<int> _requestedSeg = HashSet();
-  final Set<int> _emptySeg = HashSet();
 
   void dispose() {
     _dmSegMap.clear();
     _requestedSeg.clear();
-    _emptySeg.clear();
   }
 
   Future<void> queryDanmaku(int segmentIndex) async {
@@ -54,12 +52,7 @@ class PlDanmakuController {
       if (response.state == 1) {
         _plPlayerController.dmState.add(_cid);
       }
-      if (response.elems.isEmpty) {
-        _emptySeg.add(segmentIndex);
-      } else {
-        _emptySeg.remove(segmentIndex);
-        handleDanmaku(response.elems);
-      }
+      handleDanmaku(response.elems);
     } else {
       _requestedSeg.remove(segmentIndex);
     }
@@ -96,9 +89,6 @@ class PlDanmakuController {
       (_dmSegMap[pos] ??= []).add(element);
     }
   }
-
-  bool isCurrentSegmentKnownEmpty(int progress) =>
-      !_isFileSource && _emptySeg.contains(DmUtils.calcSegment(progress));
 
   List<DanmakuElem>? getCurrentDanmaku(int progress) {
     if (_isFileSource) {

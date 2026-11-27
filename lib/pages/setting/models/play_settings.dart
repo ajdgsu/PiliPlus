@@ -35,13 +35,6 @@ List<SettingsModel> get playSettings => [
     title: '倍速设置',
     subtitle: '设置视频播放速度',
   ),
-  const SwitchModel(
-    title: '弹幕跟随视频倍速',
-    subtitle: '关闭后弹幕始终使用基础滚动和静态时长',
-    leading: Icon(Icons.speed_outlined),
-    setKey: SettingBoxKey.syncDanmakuPlaybackSpeed,
-    defaultVal: true,
-  ),
   if (kDebugMode || Platform.isAndroid)
     NormalModel(
       onTap: _showAngleDegreesDialog,
@@ -49,41 +42,6 @@ List<SettingsModel> get playSettings => [
       title: '倾斜角度阈值',
       getSubtitle: () => '当前:「${Pref.angleDegrees}°」',
     ),
-  if (Platform.isAndroid) ...[
-    const SwitchModel(
-      title: '对角线渲染模式',
-      subtitle: '全屏时整体旋转播放器画布，适配折叠屏方形内屏',
-      leading: Icon(Icons.screen_rotation_alt_outlined),
-      setKey: SettingBoxKey.enableDiagonalRender,
-      defaultVal: false,
-    ),
-    NormalModel(
-      onTap: _showDiagonalRenderDirectionDialog,
-      leading: const Icon(Icons.rotate_90_degrees_cw_outlined),
-      title: '对角线方向',
-      getSubtitle: () => '当前:「${_diagonalRenderDirectionText()}」',
-    ),
-    NormalModel(
-      onTap: _showDiagonalRenderAngleOffsetDialog,
-      leading: const Icon(MdiIcons.angleAcute),
-      title: '倾斜角度偏移',
-      getSubtitle: () =>
-          '当前:「${_formatSignedDegrees(Pref.diagonalRenderAngleOffset)}」',
-    ),
-    NormalModel(
-      onTap: _showDiagonalRenderScaleDialog,
-      leading: const Icon(Icons.zoom_out_map_outlined),
-      title: '视频缩放倍率',
-      getSubtitle: () => '当前:「${_formatDiagonalRenderScale()}」',
-    ),
-    NormalModel(
-      onTap: _showDiagonalDanmakuVerticalOffsetDialog,
-      leading: const Icon(Icons.swap_vert),
-      title: '弹幕上下偏移',
-      getSubtitle: () =>
-          '当前:「${Pref.diagonalDanmakuVerticalOffset.toStringAsFixed(2)}」',
-    ),
-  ],
   if (kDebugMode || Platform.isAndroid)
     NormalModel(
       title: '音量均衡',
@@ -107,7 +65,7 @@ List<SettingsModel> get playSettings => [
     title: '超分辨率',
     leading: const Icon(Icons.stay_current_landscape_outlined),
     getSubtitle: () =>
-        '当前:「${Pref.superResolutionType.label}」\n默认设置对番剧生效, 其他视频默认关闭\n超分辨率需要启用硬件解码, 若启用硬件解码后仍然不生效, 尝试切换硬件解码器为 auto-copy',
+        '当前:「${Pref.superResolutionType.label}」\n默认设置对番剧以外的视频生效, 番剧视频默认关闭\n超分辨率需要启用硬件解码, 若启用硬件解码后仍然不生效, 尝试切换硬件解码器为 auto-copy',
     onTap: _showSuperResolutionDialog,
   ),
   const SwitchModel(
@@ -318,6 +276,12 @@ List<SettingsModel> get playSettings => [
     setKey: SettingBoxKey.keyboardControl,
     defaultVal: true,
   ),
+  const SwitchModel(
+    title: '自动佩戴直播间粉丝牌',
+    leading: Icon(MdiIcons.medalOutline),
+    setKey: SettingBoxKey.autoWearMedal,
+    defaultVal: false,
+  ),
   PopupModel(
     title: 'SuperChat (醒目留言) 显示类型',
     leading: const Icon(Icons.live_tv),
@@ -514,108 +478,6 @@ Future<void> _showAngleDegreesDialog(
   );
   if (res != null) {
     await GStorage.setting.put(SettingBoxKey.angleDegrees, res.toInt());
-    setState();
-  }
-}
-
-String _diagonalRenderDirectionText() {
-  return Pref.diagonalRenderClockwise ? '顺时针' : '逆时针';
-}
-
-String _formatSignedDegrees(double value) {
-  final sign = value > 0 ? '+' : '';
-  return '$sign${value.toStringAsFixed(1)}°';
-}
-
-String _formatDiagonalRenderScale() {
-  final value = Pref.diagonalRenderScale;
-  if (value == 0) return '不裁剪模式';
-  if (value == 100) return '无黑边模式';
-  return value.toStringAsFixed(0);
-}
-
-Future<void> _showDiagonalRenderDirectionDialog(
-  BuildContext context,
-  VoidCallback setState,
-) async {
-  final res = await showDialog<bool>(
-    context: context,
-    builder: (context) => SelectDialog<bool>(
-      title: '对角线方向',
-      value: Pref.diagonalRenderClockwise,
-      values: const [(true, '顺时针'), (false, '逆时针')],
-    ),
-  );
-  if (res != null) {
-    await GStorage.setting.put(SettingBoxKey.diagonalRenderClockwise, res);
-    setState();
-  }
-}
-
-Future<void> _showDiagonalRenderAngleOffsetDialog(
-  BuildContext context,
-  VoidCallback setState,
-) async {
-  final res = await showDialog<double>(
-    context: context,
-    builder: (context) => SliderDialog(
-      title: const Text('倾斜角度偏移'),
-      min: -45.0,
-      max: 45.0,
-      divisions: 180,
-      precise: 1,
-      value: Pref.diagonalRenderAngleOffset,
-      suffix: '°',
-    ),
-  );
-  if (res != null) {
-    await GStorage.setting.put(SettingBoxKey.diagonalRenderAngleOffset, res);
-    setState();
-  }
-}
-
-Future<void> _showDiagonalRenderScaleDialog(
-  BuildContext context,
-  VoidCallback setState,
-) async {
-  final res = await showDialog<double>(
-    context: context,
-    builder: (context) => SliderDialog(
-      title: const Text('视频缩放倍率'),
-      min: 0.0,
-      max: 100.0,
-      divisions: 100,
-      precise: 0,
-      value: Pref.diagonalRenderScale,
-    ),
-  );
-  if (res != null) {
-    await GStorage.setting.put(SettingBoxKey.diagonalRenderScale, res);
-    setState();
-  }
-}
-
-Future<void> _showDiagonalDanmakuVerticalOffsetDialog(
-  BuildContext context,
-  VoidCallback setState,
-) async {
-  final res = await showDialog<double>(
-    context: context,
-    builder: (context) => SliderDialog(
-      title: const Text('弹幕上下偏移'),
-      min: 0.0,
-      max: 1.0,
-      divisions: 100,
-      precise: 2,
-      value: Pref.diagonalDanmakuVerticalOffset,
-      manualInput: true,
-    ),
-  );
-  if (res != null) {
-    await GStorage.setting.put(
-      SettingBoxKey.diagonalDanmakuVerticalOffset,
-      res.clamp(0.0, 1.0),
-    );
     setState();
   }
 }
