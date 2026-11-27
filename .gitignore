@@ -163,3 +163,5 @@ test*
 .beads-credential-key
 .beads/proxieddb/
 *.gate.lock*
+
+.codegraph
