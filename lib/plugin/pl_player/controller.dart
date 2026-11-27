@@ -475,7 +475,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       ? null
       : Pref.defaultVideoQa;
   late int cacheAudioQa = Pref.defaultAudioQa;
-  bool enableHeart = true;
+  bool get enableHeart => Accounts.heartbeat.isLogin && !Pref.historyPause;
   late final String? hwdec = Pref.enableHA ? Pref.hardwareDecoding : null;
 
   late final progressType = Pref.btmProgressBehavior;
@@ -657,10 +657,6 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
             angleDegrees: Platform.isAndroid ? Pref.angleDegrees : null,
           )
           .listen(_onOrientationChanged);
-    }
-
-    if (!Accounts.heartbeat.isLogin || Pref.historyPause) {
-      enableHeart = false;
     }
 
     if (Platform.isAndroid && autoPiP) {
@@ -920,7 +916,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
 
       final pp = player;
       if (!isAnim) {
-        setShader(superResolutionType.value, pp);
+        await setShader(superResolutionType.value, pp);
       }
       pp.setProperty("sharpen", "0.3");
       await player.setAudioTrack(AudioTrack.auto());
