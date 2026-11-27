@@ -1,0 +1,7 @@
+{
+  "database": "dolt",
+  "backend": "dolt",
+  "dolt_mode": "embedded",
+  "dolt_database": "PiliPlus",
+  "project_id": "74c51f9d-18e4-42bb-863f-e2875932ce28"
+}
