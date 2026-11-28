@@ -140,6 +140,8 @@ class PrefetchProxy {
       if (session.config == PrefetchConfig.fromPrefs()) return uri;
       _sessions.remove(token);
       unawaited(session.close());
+      // 旧 token 已不再被控制器持有，注册项也一并丢掉，否则它还能按旧配置复活。
+      _entries.remove(token);
     }
     final entry = _entries[token];
     if (entry == null) return uri;

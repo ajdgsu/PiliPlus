@@ -340,7 +340,8 @@ class _PLVideoPlayerState extends State<PLVideoPlayer>
     // Keep playing in the PiP window.
     if (Platform.isIOS && IOSPipHelper.isActive) return;
     if (const <AppLifecycleState>[.paused, .detached].contains(state)) {
-      _backgroundedAt = DateTime.now();
+      // 只记第一次，paused 之后再来 detached 不能把计时起点往后推。
+      _backgroundedAt ??= DateTime.now();
       if (!plPlayerController.continuePlayInBackground.value) {
         final player = plPlayerController.videoPlayerController;
         if (player != null && player.state.playing) {
@@ -367,9 +368,22 @@ class _PLVideoPlayerState extends State<PLVideoPlayer>
   /// 后台停留久了，画面/音频输出可能已经失效（表现为画面冻结或音频消失），
   /// 重开一次媒体比直接续播可靠；短暂切走则照常续播。
   void _resumeAfterBackground(Duration away) {
-    if (away > const Duration(seconds: 20) &&
-        plPlayerController.refreshPlayer() != null) {
-      return;
+    if (away > const Duration(seconds: 20)) {
+      final refreshed = plPlayerController.refreshPlayer();
+      if (refreshed != null) {
+        // 重开失败、或被期间发生的切源取消，都要退回普通续播，别把人晾在暂停态。
+        unawaited(
+          refreshed
+              .then<void>((_) {
+                if (plPlayerController.videoPlayerController?.state.playing !=
+                    true) {
+                  plPlayerController.play();
+                }
+              })
+              .catchError((_) => plPlayerController.play()),
+        );
+        return;
+      }
     }
     plPlayerController.play();
   }

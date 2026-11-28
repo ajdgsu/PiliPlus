@@ -942,7 +942,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       _proxyTokens.addAll(tokens);
       _proxied = tokens.isNotEmpty;
       // 配置Player 音轨、字幕等等
-      await _createVideoController(playSource, seekTo, volume, rotate);
+      await _createVideoController(gen, playSource, seekTo, volume, rotate);
 
       // 页面在创建期间销毁：刚挂上的播放器没人管，必须在这里收掉。
       if (_playerCount == 0) {
@@ -968,14 +968,15 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       onInit?.call();
       return true;
     } catch (err, stackTrace) {
-      dataStatus.value = DataStatus.error;
+      // 已被取代的旧任务失败时，别把新任务的状态改成 error。
+      if (gen == _sourceGen) dataStatus.value = DataStatus.error;
       if (kDebugMode) {
         debugPrint(stackTrace.toString());
         debugPrint('plPlayer err:  $err');
       }
       return false;
     } finally {
-      _processing = false;
+      if (gen == _sourceGen) _processing = false;
     }
   }
 
@@ -1089,6 +1090,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
 
   // 配置播放器
   Future<void> _createVideoController(
+    int gen,
     DataSource dataSource,
     Duration? seekTo,
     Volume? volume,
@@ -1165,6 +1167,8 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     }
 
     assert(!isLive || seekTo == null);
+    // 排队超时后旧任务可能还在跑：别再把旧媒体塞进播放器，交给新任务。
+    if (gen != _sourceGen) return;
     await player.open(
       Media(
         video,
@@ -1216,6 +1220,8 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       }
     }
     if (!isLive) media = media.copyWith(start: ctr.state.position);
+    // 排队超时后旧重开可能还在跑：别再把旧媒体塞回去。
+    if (gen != _sourceGen) return;
     await ctr.open(media, play: true);
   }
 
