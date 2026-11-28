@@ -1221,10 +1221,14 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       ),
       play: false,
     );
+    // 排队超时后旧 open 可能比新源更晚返回，此时播放器里已经是新源，
+    // 再按旧位置 seek 会把新源跳错地方。
+    if (gen != _sourceGen) return;
     // `--start` 是等 demuxer 就绪后才生效的，实测会从头顺序读很久；
     // 显式再 seek 一次走的是普通 seek 路径，能立刻跳到目标位置。
     if (seekTo != null && seekTo > Duration.zero) {
       await player.seek(seekTo);
+      if (gen != _sourceGen) return;
     }
     _nudgeSurface();
   }
@@ -1328,7 +1332,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     _beginReopen(ctr.state.position);
     try {
       await ctr.open(media, play: true);
-      _nudgeSurface();
+      if (gen == _sourceGen) _nudgeSurface();
     } finally {
       _endReopen();
     }
