@@ -1,0 +1,330 @@
+import 'package:PiliPlus/plugin/pl_player/utils/prefetch/edl_rewriter.dart';
+import 'package:PiliPlus/plugin/pl_player/utils/prefetch/prefetch_config.dart';
+import 'package:PiliPlus/plugin/pl_player/utils/prefetch/prefetch_scheduler.dart';
+import 'package:PiliPlus/plugin/pl_player/utils/prefetch/range_header.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+const int _mb = 0x100000;
+
+class _Clock {
+  int value = 0;
+
+  int call() => value;
+
+  void advance(int ms) => value += ms;
+}
+
+PrefetchScheduler _scheduler({
+  required int total,
+  required _Clock clock,
+  int tileBytes = _mb,
+  int minChunk = _mb,
+  int threads = 4,
+  int minSpeed = 200 * 1024,
+  int cooldown = 5000,
+}) => PrefetchScheduler(
+  totalSize: total,
+  tileBytes: tileBytes,
+  minChunkBytes: minChunk,
+  maxWorkers: threads,
+  minSpeedBytesPerSec: minSpeed,
+  cooldownMs: cooldown,
+  nowMs: clock.call,
+);
+
+void main() {
+  group('parseRangeHeader', () {
+    test('open ended', () {
+      final spec = parseRangeHeader('bytes=100-') as ByteRange;
+      expect(spec.start, 100);
+      expect(spec.end, isNull);
+    });
+
+    test('closed', () {
+      final spec = parseRangeHeader('bytes=100-199') as ByteRange;
+      expect(spec.start, 100);
+      expect(spec.end, 199);
+    });
+
+    test('suffix', () {
+      expect((parseRangeHeader('bytes=-500') as SuffixRange).length, 500);
+    });
+
+    test('rejects malformed and multi range', () {
+      expect(parseRangeHeader(null), isNull);
+      expect(parseRangeHeader('items=0-1'), isNull);
+      expect(parseRangeHeader('bytes=0-1,5-9'), isNull);
+      expect(parseRangeHeader('bytes=abc'), isNull);
+      expect(parseRangeHeader('bytes=5-3'), isNull);
+      expect(parseRangeHeader('bytes=-0'), isNull);
+    });
+  });
+
+  group('resolveRange', () {
+    test('no spec is full', () {
+      expect(resolveRange(null, 100), isA<FullRange>());
+    });
+
+    test('clamps end past eof', () {
+      final range = resolveRange(const ByteRange(90, 500), 100) as PartialRange;
+      expect(range.start, 90);
+      expect(range.end, 99);
+    });
+
+    test('suffix larger than file starts at zero', () {
+      final range = resolveRange(const SuffixRange(500), 100) as PartialRange;
+      expect(range.start, 0);
+      expect(range.end, 99);
+    });
+
+    test('start past eof is unsatisfiable', () {
+      expect(resolveRange(const ByteRange(100, null), 100), isA<UnsatisfiableRange>());
+    });
+  });
+
+  group('edl', () {
+    test('rewrites urls and keeps length suffix', () {
+      const source =
+          'edl://!no_chapters;%31%https://a.example/x.m4s,length=10.0;'
+          '%31%https://b.example/y.m4s,length=20.0;';
+      final out = rewriteEdl(source, (url) => 'http://127.0.0.1:1/t/$url');
+      expect(out, startsWith('edl://!no_chapters;'));
+      expect(out, contains(',length=10.0;'));
+      expect(out, contains(',length=20.0;'));
+      expect(out, contains('http://127.0.0.1:1/t/https://a.example/x.m4s'));
+      final entries = parseEdl(out);
+      expect(entries[1].url, 'http://127.0.0.1:1/t/https://a.example/x.m4s');
+      expect(entries[1].suffix, ',length=10.0');
+    });
+
+    test('round trips a plain url', () {
+      const source = 'edl://%23%https://a.example/x.m4s;';
+      expect(buildEdl(parseEdl(source)), source);
+    });
+  });
+
+  group('PrefetchConfig', () {
+    test('clamps out of range values', () {
+      final config = PrefetchConfig(
+        threads: 99,
+        minSpeedKb: -5,
+        cooldownSeconds: 99,
+        minChunkMb: 0.1,
+      );
+      expect(config.threads, kPrefetchThreadsCeil);
+      expect(config.minSpeedBytesPerSec, 0);
+      expect(config.cooldownMs, kPrefetchCooldownCeil * 1000);
+      expect(config.minChunkBytes, kPrefetchMinChunkFloor);
+    });
+
+    test('tile is at least the minimum chunk', () {
+      final config = PrefetchConfig(
+        threads: 4,
+        minSpeedKb: 200,
+        cooldownSeconds: 5,
+        minChunkMb: 4,
+      );
+      expect(config.tileBytes, 4 * _mb);
+      expect(config.windowBytes, 16 * _mb);
+    });
+
+    test('tile follows the cooldown budget when larger', () {
+      final config = PrefetchConfig(
+        threads: 4,
+        minSpeedKb: 2000,
+        cooldownSeconds: 10,
+        minChunkMb: 0.5,
+      );
+      expect(config.tileBytes, 20480000);
+    });
+
+    test('tile shrinks for small files so workers stay busy', () {
+      final config = PrefetchConfig(
+        threads: 4,
+        minSpeedKb: 10000,
+        cooldownSeconds: 5,
+        minChunkMb: 1,
+      );
+      expect(config.tileBytes, kPrefetchTileCeil);
+      expect(config.tileFor(35 * _mb), (35 * _mb / 8).ceil());
+      expect(config.tileFor(1000), _mb);
+    });
+
+    test('tile is capped for extreme settings', () {
+      final config = PrefetchConfig(
+        threads: 4,
+        minSpeedKb: 2000,
+        cooldownSeconds: 30,
+        minChunkMb: 0.5,
+      );
+      expect(config.tileBytes, kPrefetchTileCeil);
+    });
+  });
+
+  group('PrefetchScheduler', () {
+    test('first batch connects without cooldown', () {
+      final clock = _Clock();
+      final scheduler = _scheduler(total: 10 * _mb, clock: clock);
+      expect(scheduler.claim(0), 0);
+      expect(scheduler.claim(1), isNotNull);
+    });
+
+    test('a finished worker waits for the cooldown', () {
+      final clock = _Clock();
+      final scheduler = _scheduler(total: 10 * _mb, clock: clock)
+        ..claim(0)
+        ..completeRun(0);
+      expect(scheduler.cooldownLeft(0), 5000);
+      expect(scheduler.claim(0), isNull);
+      clock.advance(4999);
+      expect(scheduler.claim(0), isNull);
+      clock.advance(1);
+      expect(scheduler.claim(0), isNotNull);
+    });
+
+    test('slow worker is aborted after the grace period', () {
+      final clock = _Clock();
+      final scheduler = _scheduler(total: 10 * _mb, clock: clock)..claim(0);
+      clock.advance(1000);
+      expect(scheduler.tick(), isEmpty);
+      clock.advance(3000);
+      expect(scheduler.tick(), [0]);
+    });
+
+    test('fast worker is not aborted', () {
+      final clock = _Clock();
+      final scheduler = _scheduler(total: 10 * _mb, clock: clock)..claim(0);
+      clock.advance(3500);
+      scheduler.recordBytes(0, 4 * _mb);
+      expect(scheduler.tick(), isEmpty);
+    });
+
+    test('grace shrinks for small tiles and high thresholds', () {
+      final clock = _Clock();
+      final scheduler = _scheduler(
+        total: 10 * _mb,
+        clock: clock,
+        tileBytes: 0x10000,
+        minSpeed: 10 * _mb,
+      );
+      expect(scheduler.speedGraceMs, kPrefetchSpeedGraceMinMs);
+    });
+
+    test('speed check disabled when threshold is zero', () {
+      final clock = _Clock();
+      final scheduler = _scheduler(total: 10 * _mb, clock: clock, minSpeed: 0)
+        ..claim(0);
+      clock.advance(10_000);
+      expect(scheduler.tick(), isEmpty);
+    });
+
+    test('file smaller than the minimum chunk uses one worker', () {
+      final clock = _Clock();
+      final scheduler = _scheduler(total: 1000, clock: clock);
+      expect(scheduler.effectiveMaxWorkers, 1);
+      expect(scheduler.claim(0), 0);
+      expect(scheduler.claim(1), isNull);
+    });
+
+    test('short tail is merged into the previous run', () {
+      final clock = _Clock();
+      final scheduler = _scheduler(total: 2 * _mb + 1000, clock: clock);
+      final start = scheduler.claim(0)!;
+      expect(scheduler.tileEnd(scheduler.runEndOf(0)!), 2 * _mb + 1000);
+      expect(start, 0);
+    });
+
+    test('claims stay inside the window', () {
+      final clock = _Clock();
+      final scheduler = _scheduler(
+        total: 100 * _mb,
+        clock: clock,
+        threads: 2,
+        minChunk: 0x10000,
+      )..claim(0);
+      final end = scheduler.tileEnd(scheduler.runEndOf(0)!);
+      expect(end, lessThanOrEqualTo(scheduler.windowBytes));
+    });
+
+    test('frontier follows the smallest reader offset', () {
+      final clock = _Clock();
+      final scheduler = _scheduler(total: 100 * _mb, clock: clock)
+        ..addReader(1, 50 * _mb)
+        ..addReader(2, 10 * _mb);
+      expect(scheduler.frontier, 10 * _mb);
+      scheduler.removeReader(2);
+      expect(scheduler.frontier, 50 * _mb);
+    });
+
+    test('released tiles can be claimed again', () {
+      final clock = _Clock();
+      final scheduler = _scheduler(total: 10 * _mb, clock: clock);
+      final first = scheduler.claim(0)!;
+      scheduler.finishRun(0, newBytes: 1);
+      clock.advance(5000);
+      expect(scheduler.claim(1), first);
+    });
+
+    test('waitRange completes once the bytes are written', () async {
+      final clock = _Clock();
+      final scheduler = _scheduler(total: 10 * _mb, clock: clock);
+      final wait = scheduler.waitRange(0, kPrefetchBlockBytes);
+      expect(wait, isNotNull);
+      scheduler.markWritten(0, kPrefetchBlockBytes);
+      await wait;
+      expect(scheduler.waitRange(0, kPrefetchBlockBytes), isNull);
+    });
+
+    test('close fails pending waiters', () async {
+      final clock = _Clock();
+      final scheduler = _scheduler(total: 10 * _mb, clock: clock);
+      final wait = scheduler.waitRange(0, kPrefetchBlockBytes)!;
+      scheduler.close();
+      await expectLater(wait, throwsA(isA<PrefetchAborted>()));
+    });
+
+    test('markWritten only counts fresh bytes', () {
+      final clock = _Clock();
+      final scheduler = _scheduler(total: 10 * _mb, clock: clock);
+      expect(scheduler.markWritten(0, 1000), 1000);
+      expect(scheduler.markWritten(0, 1000), 0);
+      expect(scheduler.markWritten(500, 1000), 500);
+    });
+
+    test('repeated partial runs without new bytes fail the tile', () {
+      final clock = _Clock();
+      final scheduler = _scheduler(total: 10 * _mb, clock: clock, cooldown: 0);
+      for (var i = 0; i <= kPrefetchMaxZeroStreak; i++) {
+        expect(scheduler.claim(0), isNotNull);
+        final fresh = scheduler.markWritten(0, 1000);
+        scheduler.finishRun(0, newBytes: fresh);
+      }
+      expect(scheduler.isTileFailed(0), isTrue);
+    });
+
+    test('a reader arriving after a tile failed gets an error', () async {
+      final clock = _Clock();
+      final scheduler = _scheduler(total: 10 * _mb, clock: clock, cooldown: 0);
+      for (var i = 0; i <= kPrefetchMaxZeroStreak; i++) {
+        scheduler
+          ..claim(0)
+          ..finishRun(0, newBytes: 0);
+      }
+      expect(scheduler.isTileFailed(0), isTrue);
+      await expectLater(
+        scheduler.waitRange(0, kPrefetchBlockBytes)!,
+        throwsA(isA<PrefetchFailed>()),
+      );
+    });
+
+    test('repeated zero byte runs fail the tile', () {
+      final clock = _Clock();
+      final scheduler = _scheduler(total: 10 * _mb, clock: clock, cooldown: 0);
+      for (var i = 0; i < kPrefetchMaxZeroStreak; i++) {
+        expect(scheduler.claim(0), isNotNull);
+        scheduler.finishRun(0, newBytes: 0);
+      }
+      expect(scheduler.isTileFailed(0), isTrue);
+    });
+  });
+}

@@ -1,4 +1,4 @@
-import 'dart:async' show StreamSubscription, Timer;
+import 'dart:async' show StreamSubscription, Timer, unawaited;
 import 'dart:convert' show ascii, utf8;
 import 'dart:io' show Platform;
 import 'dart:math' show max, min;
@@ -28,6 +28,9 @@ import 'package:PiliPlus/plugin/pl_player/models/play_repeat.dart';
 import 'package:PiliPlus/plugin/pl_player/models/play_status.dart';
 import 'package:PiliPlus/plugin/pl_player/models/video_fit_type.dart';
 import 'package:PiliPlus/plugin/pl_player/utils/danmaku_options.dart';
+import 'package:PiliPlus/plugin/pl_player/utils/prefetch/edl_rewriter.dart';
+import 'package:PiliPlus/plugin/pl_player/utils/prefetch/prefetch_proxy.dart';
+import 'package:PiliPlus/plugin/pl_player/utils/prefetch/prefetch_session.dart';
 import 'package:PiliPlus/plugin/pl_player/utils/fullscreen.dart';
 import 'package:PiliPlus/services/service_locator.dart';
 import 'package:PiliPlus/utils/accounts.dart';
@@ -689,8 +692,89 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   bool _processing = false;
   bool get processing => _processing;
 
+  /// 本次播放是否走本地预取代理
+  bool _proxied = false;
+  final List<String> _proxyTokens = [];
+
+  String get _systemProxy {
+    if (!Pref.enableSystemProxy) return '';
+    final host = Pref.systemProxyHost;
+    final port = int.tryParse(Pref.systemProxyPort);
+    if (port == null || host.isEmpty) return '';
+    return 'http://$host:$port';
+  }
+
   // offline
   bool get isFileSource => dataSource is FileSource;
+
+  /// 把网络源换成本地预取代理地址；不满足条件时原样返回。
+  Future<DataSource> _proxySource(DataSource source) async {
+    await _releaseProxy();
+    _proxied = false;
+    if (isLive || source is! NetworkSource || Pref.prefetchThreads <= 1) {
+      return source;
+    }
+    final headers = <String, String>{
+      'user-agent': BrowserUa.pc,
+      'referer': HttpString.baseUrl,
+    };
+    Future<String?> rewrite(String url) async {
+      final proxied = await PrefetchProxy.instance.register(
+        url: url,
+        headers: headers,
+        kind: MediaKind.video,
+      );
+      if (proxied == null) return null;
+      _proxyTokens.add(_tokenOf(proxied));
+      return proxied;
+    }
+
+    final video = source.videoSource;
+    final String? videoSource;
+    if (isEdl(video)) {
+      final entries = parseEdl(video);
+      final rewritten = <EdlEntry>[];
+      var ok = true;
+      for (final entry in entries) {
+        if (!entry.isUrl) {
+          rewritten.add(entry);
+          continue;
+        }
+        final proxied = await rewrite(entry.url);
+        if (proxied == null) {
+          ok = false;
+          break;
+        }
+        rewritten.add(EdlEntry(proxied, entry.suffix));
+      }
+      videoSource = ok ? buildEdl(rewritten) : null;
+    } else {
+      videoSource = await rewrite(video);
+    }
+    if (videoSource == null) {
+      await _releaseProxy();
+      return source;
+    }
+
+    String? audioSource;
+    if (source.audioSource case final audio? when (audio.isNotEmpty)) {
+      audioSource = await rewrite(audio);
+    }
+    _proxied = true;
+    debugPrint('[prefetch] proxied ${_proxyTokens.length} url(s)');
+    return NetworkSource(videoSource: videoSource, audioSource: audioSource);
+  }
+
+  static String _tokenOf(String url) => Uri.parse(url).pathSegments.first;
+
+  Future<void> _releaseProxy() async {
+    if (_proxyTokens.isEmpty) return;
+    final tokens = List<String>.of(_proxyTokens);
+    _proxyTokens.clear();
+    for (final token in tokens) {
+      await PrefetchProxy.instance.release(token);
+    }
+  }
 
   // 初始化资源
   Future<void> setDataSource(
@@ -750,8 +834,9 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       if (_playerCount == 0) {
         return;
       }
+      final playSource = await _proxySource(dataSource);
       // 配置Player 音轨、字幕等等
-      await _createVideoController(dataSource, seekTo, volume, rotate);
+      await _createVideoController(playSource, seekTo, volume, rotate);
 
       if (_playerCount == 0) {
         _removeListeners();
@@ -920,22 +1005,16 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       }
       pp.setProperty("sharpen", "0.3");
       await player.setAudioTrack(AudioTrack.auto());
-      if (Pref.enableSystemProxy) {
-        final systemProxyHost = Pref.systemProxyHost;
-        final systemProxyPort = int.tryParse(Pref.systemProxyPort);
-        if (systemProxyPort != null && systemProxyHost.isNotEmpty) {
-          pp.setProperty(
-            "http-proxy",
-            'http://$systemProxyHost:$systemProxyPort',
-          );
-        }
-      }
 
       _videoPlayerController = player;
       if (isAnim && superResolutionType.value != .disable) {
         await setShader();
       }
     }
+
+    // 走本地代理时上游 dio 已应用系统代理，mpv 直连回环即可，避免二次代理。
+    // 该属性是全局的，必须每次重设，否则会跨视频泄漏。
+    player.setProperty('http-proxy', _proxied ? '' : _systemProxy);
 
     final Map<String, String> extras = {
       if (dataSource is FileSource)
@@ -981,11 +1060,26 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       return null;
     }
     if (_videoPlayerController case final ctr? when (ctr.current.isNotEmpty)) {
-      var media = ctr.current.last;
-      if (!isLive) media = media.copyWith(start: ctr.state.position);
-      return ctr.open(media, play: true);
+      return _reopen(ctr);
     }
     return null;
+  }
+
+  Future<void> _reopen(Player ctr) async {
+    var media = ctr.current.last;
+    if (_proxied) {
+      // 会话可能已因空闲销毁，换成新 token 再打开。
+      final uri = await PrefetchProxy.instance.revive(media.uri);
+      if (uri != media.uri) {
+        final oldToken = _tokenOf(media.uri);
+        _proxyTokens
+          ..remove(oldToken)
+          ..add(_tokenOf(uri));
+        media = media.copyWith(uri: uri);
+      }
+    }
+    if (!isLive) media = media.copyWith(start: ctr.state.position);
+    await ctr.open(media, play: true);
   }
 
   // 开始播放
@@ -1144,13 +1238,17 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
         if (isLive) {
           if (event.startsWith('tcp: ffurl_read returned ') ||
               event.startsWith("Failed to open https://") ||
-              event.startsWith("Can not open external file https://")) {
+              event.startsWith("Failed to open http://") ||
+              event.startsWith("Can not open external file https://") ||
+              event.startsWith("Can not open external file http://")) {
             Timer(const Duration(milliseconds: 3000), refreshPlayer);
           }
           return;
         }
         if (event.startsWith("Failed to open https://") ||
+            event.startsWith("Failed to open http://") ||
             event.startsWith("Can not open external file https://") ||
+            event.startsWith("Can not open external file http://") ||
             //tcp: ffurl_read returned 0xdfb9b0bb
             //tcp: ffurl_read returned 0xffffff99
             event.startsWith('tcp: ffurl_read returned ')) {
@@ -1674,6 +1772,8 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     }
 
     _playerCount = 0;
+    _proxyTokens.clear();
+    unawaited(PrefetchProxy.instance.dispose());
     if (removeSafeArea) {
       showSystemBar();
     }

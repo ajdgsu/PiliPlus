@@ -860,6 +860,22 @@ abstract final class Pref {
   static double get liveBufferSec =>
       _setting.get(SettingBoxKey.liveBufferSec, defaultValue: 0.0);
 
+  /// 点播多线程预取线程数，1 表示关闭
+  static int get prefetchThreads =>
+      _setting.get(SettingBoxKey.prefetchThreads, defaultValue: 4);
+
+  /// 单条连接低于该速度（KB/s）就断开重连，0 表示不检测
+  static int get prefetchMinSpeed =>
+      _setting.get(SettingBoxKey.prefetchMinSpeed, defaultValue: 200);
+
+  /// 断开后重连的冷却时间（s）
+  static int get prefetchCooldown =>
+      _setting.get(SettingBoxKey.prefetchCooldown, defaultValue: 5);
+
+  /// 单个分片的最小字节数（MB）
+  static double get prefetchMinChunk =>
+      _setting.get(SettingBoxKey.prefetchMinChunk, defaultValue: 1.0);
+
   static Map<String, String> initBuffer([double playbackSpeed = 1.0]) {
     final bufSec = Pref.bufferSec * playbackSpeed;
     final bufSiz = (Pref.bufferSize * 0x100000).toStringAsFixed(0);

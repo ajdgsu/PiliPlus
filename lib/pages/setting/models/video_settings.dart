@@ -6,6 +6,7 @@ import 'package:PiliPlus/models/common/video/video_decode_type.dart';
 import 'package:PiliPlus/pages/setting/models/model.dart';
 import 'package:PiliPlus/pages/setting/widgets/ordered_multi_select_dialog.dart';
 import 'package:PiliPlus/pages/setting/widgets/select_dialog.dart';
+import 'package:PiliPlus/pages/setting/widgets/slider_dialog.dart';
 import 'package:PiliPlus/plugin/pl_player/models/audio_output_type.dart';
 import 'package:PiliPlus/plugin/pl_player/models/hwdec_type.dart';
 import 'package:PiliPlus/utils/filtering_text.dart';
@@ -179,6 +180,34 @@ List<SettingsModel> get videoSettings => [
     getSubtitle: () =>
         '当前：${Pref.liveBufferSec > 0 ? '${Pref.liveBufferSec}s' : '不限制'}。仅对直播流生效，大于0时可限制直播缓冲时长以降低延迟（此选项即mpv的--cache-secs）',
     onTap: _showLiveBufferSecDialog,
+  ),
+  NormalModel(
+    title: '多线程预取线程数',
+    leading: const Icon(Icons.call_split_outlined),
+    getSubtitle: () =>
+        '当前：${Pref.prefetchThreads}。直接观看时用几条连接并行拉流，1 为关闭（仅对点播生效，重新打开视频生效）',
+    onTap: _showPrefetchThreadsDialog,
+  ),
+  NormalModel(
+    title: '预取断线速度阈值',
+    leading: const Icon(Icons.speed_outlined),
+    getSubtitle: () =>
+        '当前：${Pref.prefetchMinSpeed}KB/s。任意一条连接低于该速度就断开重连，0 为不检测',
+    onTap: _showPrefetchMinSpeedDialog,
+  ),
+  NormalModel(
+    title: '预取重连冷却',
+    leading: const Icon(Icons.timer_outlined),
+    getSubtitle: () =>
+        '当前：${Pref.prefetchCooldown}s。断开后至少等待这么久再连，避免连接风暴',
+    onTap: _showPrefetchCooldownDialog,
+  ),
+  NormalModel(
+    title: '预取最小分片',
+    leading: const Icon(Icons.straighten_outlined),
+    getSubtitle: () =>
+        '当前：${Pref.prefetchMinChunk}MB。剩余数据不足该值就不再拆新连接，避免小文件也并发',
+    onTap: _showPrefetchMinChunkDialog,
   ),
   NormalModel(
     title: '自动同步',
@@ -664,3 +693,92 @@ void _showLiveBufferSecDialog(BuildContext context, VoidCallback setState) =>
       title: '直播缓冲时长',
       suffix: 's',
     );
+
+Future<void> _showIntDialog(
+  BuildContext context,
+  VoidCallback setState, {
+  required String key,
+  required int defVal,
+  required String title,
+  required int min,
+  required int max,
+  required String suffix,
+}) async {
+  final current = (GStorage.setting.get(key) ?? defVal) as int;
+  final res = await showDialog<double>(
+    context: context,
+    builder: (context) => SliderDialog(
+      title: Text(title),
+      min: min.toDouble(),
+      max: max.toDouble(),
+      divisions: max - min,
+      precise: 0,
+      value: current.clamp(min, max).toDouble(),
+      suffix: suffix,
+    ),
+  );
+  if (res == null) return;
+  await GStorage.setting.put(key, res.toInt());
+  setState();
+  SmartDialog.showToast('重新打开视频生效');
+}
+
+void _showPrefetchThreadsDialog(BuildContext context, VoidCallback setState) =>
+    _showIntDialog(
+      context,
+      setState,
+      key: SettingBoxKey.prefetchThreads,
+      defVal: 4,
+      title: '多线程预取线程数',
+      min: 1,
+      max: 16,
+      suffix: ' 条',
+    );
+
+void _showPrefetchMinSpeedDialog(BuildContext context, VoidCallback setState) =>
+    _showIntDialog(
+      context,
+      setState,
+      key: SettingBoxKey.prefetchMinSpeed,
+      defVal: 200,
+      title: '预取断线速度阈值',
+      min: 0,
+      max: 10000,
+      suffix: 'KB/s',
+    );
+
+void _showPrefetchCooldownDialog(BuildContext context, VoidCallback setState) =>
+    _showIntDialog(
+      context,
+      setState,
+      key: SettingBoxKey.prefetchCooldown,
+      defVal: 5,
+      title: '预取重连冷却',
+      min: 0,
+      max: 30,
+      suffix: 's',
+    );
+
+Future<void> _showPrefetchMinChunkDialog(
+  BuildContext context,
+  VoidCallback setState,
+) async {
+  final current = (GStorage.setting.get(SettingBoxKey.prefetchMinChunk) ?? 1.0)
+      as double;
+  final res = await showDialog<double>(
+    context: context,
+    builder: (context) => SliderDialog(
+      title: const Text('预取最小分片'),
+      min: 0.5,
+      max: 16,
+      divisions: 31,
+      precise: 1,
+      value: current.clamp(0.5, 16),
+      suffix: 'MB',
+    ),
+  );
+  if (res == null) return;
+  await GStorage.setting.put(SettingBoxKey.prefetchMinChunk, res);
+  setState();
+  SmartDialog.showToast('重新打开视频生效');
+}
