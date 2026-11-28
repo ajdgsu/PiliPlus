@@ -34,6 +34,8 @@ class _Upstream {
   int wrongStartValue = 0;
   /// 末位越过 EOF 时回 416，而不是像宽松 CDN 那样夹到 size-1。
   bool strictRange = false;
+  /// 忽略 Range 且不给总长（chunked），模拟最不配合的上游。
+  bool chunked = false;
 
   static Future<_Upstream> start({bool empty = false}) async {
     final body = empty ? Uint8List(0) : _body();
@@ -83,9 +85,17 @@ class _Upstream {
         (ignoreRangeAfterFirst && requests > 1)) {
       response
         ..statusCode = HttpStatus.ok
-        ..headers.set(HttpHeaders.contentTypeHeader, 'video/mp4')
-        ..contentLength = body.length
-        ..add(body);
+        ..headers.set(HttpHeaders.contentTypeHeader, 'video/mp4');
+      if (!chunked) response.contentLength = body.length;
+      for (var i = 0; i < body.length; i += 4096) {
+        response.add(
+          Uint8List.sublistView(
+            body,
+            i,
+            i + 4096 > body.length ? body.length : i + 4096,
+          ),
+        );
+      }
       await response.close();
       return;
     }
@@ -458,6 +468,42 @@ void main() {
     }
     client.close();
     expect(builder.takeBytes(), Uint8List.sublistView(_body(), 1000, 2000));
+  });
+
+  test('passthrough trims an unknown length upstream', () async {
+    final harness = await _Harness.start(supportsRange: false);
+    addTearDown(harness.close);
+    harness.upstream.chunked = true;
+    final client = HttpClient();
+    final request = await client.getUrl(Uri.parse(harness.url));
+    request.headers.set(HttpHeaders.rangeHeader, 'bytes=1000-1999');
+    final response = await request.close();
+    expect(response.statusCode, HttpStatus.ok);
+    final builder = BytesBuilder();
+    await for (final chunk in response) {
+      builder.add(chunk);
+    }
+    client.close();
+    expect(builder.takeBytes(), Uint8List.sublistView(_body(), 1000, 2000));
+  });
+
+  test('passthrough resolves a suffix range', () async {
+    final harness = await _Harness.start(supportsRange: false);
+    addTearDown(harness.close);
+    final client = HttpClient();
+    final request = await client.getUrl(Uri.parse(harness.url));
+    request.headers.set(HttpHeaders.rangeHeader, 'bytes=-500');
+    final response = await request.close();
+    expect(response.statusCode, HttpStatus.partialContent);
+    final builder = BytesBuilder();
+    await for (final chunk in response) {
+      builder.add(chunk);
+    }
+    client.close();
+    expect(
+      builder.takeBytes(),
+      Uint8List.sublistView(_body(), _size - 500, _size),
+    );
   });
 
   test('passthrough answers 416 past the end', () async {

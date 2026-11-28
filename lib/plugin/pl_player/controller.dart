@@ -714,6 +714,10 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
 
   /// 已排队的重载，避免错误与提前 EOF 各排一次。
   bool _reloadScheduled = false;
+  Timer? _reloadTimer;
+
+  /// 本次重开的目标位置；位置真正前进后才算这次重开成功。
+  Duration? _reopenFrom;
 
   /// 本次数据源是否允许走代理（退回直连时置位）。
   bool _proxyDisabled = false;
@@ -856,6 +860,10 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     _endedEarly = false;
     _reloadFailures = 0;
     _reloadGaveUp = false;
+    _reopenFrom = null;
+    _reloadTimer?.cancel();
+    _reloadTimer = null;
+    _reloadScheduled = false;
     // 前一次 open 若挂死，别让后面的切换无限排队；mpv 的 open 本身是 FIFO 的，
     // 超时后并行推进也不会乱序。
     final next = _loadChain.timeout(kLoadChainTimeout, onTimeout: () {}).then(
@@ -1201,7 +1209,10 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       return null;
     }
     final ctr = _videoPlayerController;
-    if (ctr == null || ctr.current.isEmpty) return null;
+    if (ctr == null || ctr.current.isEmpty) {
+      debugPrint('[player] refresh skipped ctr=$ctr');
+      return null;
+    }
     // 与 setDataSource 走同一条链，避免重开与切源的两个 open 交错。
     final gen = _sourceGen;
     final next = _loadChain.timeout(kLoadChainTimeout, onTimeout: () {}).then((_) async {
@@ -1239,7 +1250,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     if (!isLive) media = media.copyWith(start: ctr.state.position);
     // 排队超时后旧重开可能还在跑：别再把旧媒体塞回去。
     if (gen != _sourceGen) return;
-    _beginReopen();
+    _beginReopen(ctr.state.position);
     try {
       await ctr.open(media, play: true);
     } finally {
@@ -1261,15 +1272,29 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       return;
     }
     _reloadScheduled = true;
-    Timer(Duration(milliseconds: Pref.retryDelay), () {
+    final gen = _sourceGen;
+    _reloadTimer = Timer(Duration(milliseconds: Pref.retryDelay), () {
+      _reloadTimer = null;
       _reloadScheduled = false;
+      // 期间已换源：这次重载属于旧视频，交给新源自己的流程。
+      if (gen != _sourceGen) return;
       // 提前 EOF 说明播放已经停了，缓冲量不作数；普通错误仍要求确实卡住。
-      if (buffered.value != 0 && !_endedEarly) return;
-      if (!isBuffering.value && !_endedEarly) return;
+      // 直播的缓冲量没有参考意义，直接重连。
+      if (!isLive) {
+        if (buffered.value != 0 && !_endedEarly) {
+          debugPrint('[player] reload skipped buffered=${buffered.value}');
+          return;
+        }
+        if (!isBuffering.value && !_endedEarly) {
+          debugPrint('[player] reload skipped not buffering');
+          return;
+        }
+      }
       SmartDialog.showToast(
         '视频链接打开失败，重试中',
         displayTime: const Duration(milliseconds: 500),
       );
+      debugPrint('[player] reload #${_reloadFailures + 1}/$maxTries');
       if (_reloadFailures >= maxTries) {
         // 重试次数用尽还走代理就退回直连，别在同一地址上死循环。
         unawaited(_fallbackToDirect());
@@ -1281,9 +1306,10 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   }
 
   /// 重开期间屏蔽 `open` 复位出的 0 位置，避免进度条先回退再跳回。
-  void _beginReopen() {
+  void _beginReopen(Duration from) {
     _reopening = true;
     _endedEarly = false;
+    _reopenFrom = from;
     _reopenTimer?.cancel();
     // 重开失败、位置一直为 0 时兜底恢复，别让 0 位置被永久吞掉。
     _reopenTimer = Timer(const Duration(seconds: 5), () => _reopening = false);
@@ -1379,8 +1405,6 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       /// playing
       stream.playing.listen((bool playing) {
         if (playing) {
-          _reloadFailures = 0;
-          _reloadGaveUp = false;
           playerStatus = .playing;
           _stopWakeLockTimer();
           _updatePlaybackState();
@@ -1440,6 +1464,14 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       stream.position.listen((Duration position) {
         // 原地重开时 `open` 会先复位成 0，等真正的起点位置再更新。
         if (_reopening && position == Duration.zero) return;
+        // 位置真的往前走了才算重开成功：`open(play: true)` 自己就会发
+        // playing=true，不能拿它当成功信号，否则重试计数永远清零。
+        if (_reopenFrom case final from?
+            when position > from + const Duration(seconds: 1)) {
+          _reopenFrom = null;
+          _reloadFailures = 0;
+          _reloadGaveUp = false;
+        }
         final posInSeconds = position.inSeconds;
 
         if (posInSeconds != this.position.value) {
@@ -1492,7 +1524,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
               event.startsWith("Failed to open http://") ||
               event.startsWith("Can not open external file https://") ||
               event.startsWith("Can not open external file http://")) {
-            Timer(const Duration(milliseconds: 3000), refreshPlayer);
+            _scheduleReload();
           }
           return;
         }
@@ -2012,6 +2044,8 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     // 让在途/排队的切换失效，它们会自行释放本次注册的 token。
     _sourceGen++;
     _reopenTimer?.cancel();
+    _reloadTimer?.cancel();
+    _reloadTimer = null;
     _reloadScheduled = false;
     _proxyTokens.clear();
     unawaited(PrefetchProxy.instance.dispose());

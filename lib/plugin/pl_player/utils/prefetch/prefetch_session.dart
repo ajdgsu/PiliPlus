@@ -159,10 +159,17 @@ class PrefetchSession {
       return;
     }
     if (_passthrough) {
-      await _handlePassthrough(request, start, switch (spec) {
+      var passStart = start;
+      int? passEnd = switch (spec) {
         ByteRange(:final end) => end,
         _ => null,
-      });
+      };
+      // 后缀区间要按总长换算，否则透传会把整文件发回去。
+      if (spec is SuffixRange && _size > 0) {
+        passStart = (_size - spec.length).clamp(0, _size - 1);
+        passEnd = _size - 1;
+      }
+      await _handlePassthrough(request, passStart, passEnd);
       return;
     }
     await _handleSegmented(request, spec);
@@ -309,6 +316,9 @@ class PrefetchSession {
     if (response.statusCode == HttpStatus.ok) {
       // 不支持分段：丢掉这次响应，后续每个请求各自直连上游。
       debugPrint('[prefetch] upstream ignores Range -> passthrough');
+      // 200 也带总长时记下来，后缀区间和 HEAD 都要用。
+      _size = response.contentLength ?? 0;
+      _contentType = response.contentType ?? _contentType;
       token.cancel();
       _passthrough = true;
       _started = true;
@@ -756,8 +766,12 @@ class PrefetchSession {
           response.contentLength = last - start + 1;
           skip = start;
           limit = last - start + 1;
+        } else {
+          // 总长未知（chunked）：给不出 Content-Range，只能仍回 200，
+          // 但请求区间是明确的，至少把前后多余的部分裁掉。
+          skip = start;
+          if (end != null) limit = end - start + 1;
         }
-        // 总长未知（chunked）时只能原样回 200 全文件。
       } else {
         response.statusCode = upstream.statusCode;
         if (upstream.contentRange != null) {
