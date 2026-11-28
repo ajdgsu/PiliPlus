@@ -702,6 +702,16 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   /// 代理连续打开失败次数；超限后退回直连。
   int _proxyFailures = 0;
 
+  /// 正在原地重开同一媒体：`open` 会先把位置复位成 0，别让进度条回退。
+  bool _reopening = false;
+  Timer? _reopenTimer;
+
+  /// 上次播放是被中断提前结束的（不是真的播完）。
+  bool _endedEarly = false;
+
+  /// 已排队的重载，避免错误与提前 EOF 各排一次。
+  bool _reloadScheduled = false;
+
   /// 本次数据源是否允许走代理（退回直连时置位）。
   bool _proxyDisabled = false;
 
@@ -840,6 +850,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     bool allowProxy = true,
   }) {
     final gen = ++_sourceGen;
+    _endedEarly = false;
     // 前一次 open 若挂死，别让后面的切换无限排队；mpv 的 open 本身是 FIFO 的，
     // 超时后并行推进也不会乱序。
     final next = _loadChain.timeout(kLoadChainTimeout, onTimeout: () {}).then(
@@ -1223,7 +1234,50 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     if (!isLive) media = media.copyWith(start: ctr.state.position);
     // 排队超时后旧重开可能还在跑：别再把旧媒体塞回去。
     if (gen != _sourceGen) return;
-    await ctr.open(media, play: true);
+    _beginReopen();
+    try {
+      await ctr.open(media, play: true);
+    } finally {
+      _endReopen();
+    }
+  }
+
+  /// 播放中断后 3s 重载一次；错误与提前 EOF 共用，3s 内只排一次。
+  void _scheduleReload() {
+    if (_reloadScheduled) return;
+    _reloadScheduled = true;
+    Timer(const Duration(seconds: 3), () {
+      _reloadScheduled = false;
+      // 提前 EOF 说明播放已经停了，缓冲量不作数；普通错误仍要求确实卡住。
+      if (buffered.value != 0 && !_endedEarly) return;
+      if (!isBuffering.value && !_endedEarly) return;
+      SmartDialog.showToast(
+        '视频链接打开失败，重试中',
+        displayTime: const Duration(milliseconds: 500),
+      );
+      // 代理连续失败两次（约 26s）就退回直连，别在同一地址上死循环。
+      if (_proxied && ++_proxyFailures >= 2) {
+        _proxyFailures = 0;
+        unawaited(_fallbackToDirect());
+      } else {
+        refreshPlayer();
+      }
+    });
+  }
+
+  /// 重开期间屏蔽 `open` 复位出的 0 位置，避免进度条先回退再跳回。
+  void _beginReopen() {
+    _reopening = true;
+    _endedEarly = false;
+    _reopenTimer?.cancel();
+    // 重开失败、位置一直为 0 时兜底恢复，别让 0 位置被永久吞掉。
+    _reopenTimer = Timer(const Duration(seconds: 5), () => _reopening = false);
+  }
+
+  void _endReopen() {
+    _reopenTimer?.cancel();
+    _reopenTimer = null;
+    _reopening = false;
   }
 
   /// 代理连续打开失败后退回原始直连源，避免在同一地址上无限重试。
@@ -1343,6 +1397,18 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       ///completed
       stream.completed.listen((bool completed) {
         if (completed) {
+          // 网络中断时 mpv 也会置 eof-reached，位置离结尾还远就不算播完，
+          // 否则重载期间会被当成播放结束而自动切下一集。时长未知（重载失败、
+          // 还没解析出来）同样按中断处理。
+          final duration = player.state.duration;
+          if (!isLive &&
+              (duration <= Duration.zero ||
+                  player.state.position <
+                      duration - const Duration(seconds: 3))) {
+            _endedEarly = true;
+            _scheduleReload();
+            return;
+          }
           playerStatus = .completed;
           _startWakeLockTimer();
 
@@ -1356,6 +1422,8 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
 
       /// position
       stream.position.listen((Duration position) {
+        // 原地重开时 `open` 会先复位成 0，等真正的起点位置再更新。
+        if (_reopening && position == Duration.zero) return;
         final posInSeconds = position.inSeconds;
 
         if (posInSeconds != this.position.value) {
@@ -1422,27 +1490,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
           EasyThrottle.throttle(
             'controllerStream.error.listen',
             const Duration(milliseconds: 10000),
-            () => Timer(const Duration(milliseconds: 3000), () {
-              // if (kDebugMode) {
-              //   debugPrint("isBuffering.value: ${isBuffering.value}");
-              // }
-              // if (kDebugMode) {
-              //   debugPrint("_buffered.value: ${_buffered.value}");
-              // }
-              if (isBuffering.value && buffered.value == 0) {
-                SmartDialog.showToast(
-                  '视频链接打开失败，重试中',
-                  displayTime: const Duration(milliseconds: 500),
-                );
-                // 代理连续失败两次（约 26s）就退回直连，别在同一地址上死循环。
-                if (_proxied && ++_proxyFailures >= 2) {
-                  _proxyFailures = 0;
-                  unawaited(_fallbackToDirect());
-                } else {
-                  refreshPlayer();
-                }
-              }
-            }),
+            _scheduleReload,
           );
         } else if (event.startsWith('Could not open codec')) {
           SmartDialog.showToast('无法加载解码器, $event，可能会切换至软解');
@@ -1947,6 +1995,8 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     _playerCount = 0;
     // 让在途/排队的切换失效，它们会自行释放本次注册的 token。
     _sourceGen++;
+    _reopenTimer?.cancel();
+    _reloadScheduled = false;
     _proxyTokens.clear();
     unawaited(PrefetchProxy.instance.dispose());
     if (removeSafeArea) {
