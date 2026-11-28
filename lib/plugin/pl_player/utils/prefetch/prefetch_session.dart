@@ -673,7 +673,7 @@ class PrefetchSession {
       ..bufferOutput = false;
 
     try {
-      await response.flush();
+      await response.flush().timeout(_idleTimeout);
       var position = start;
       while (position <= end && !cancelled && !_closed && !_storeDead) {
         final blockEnd = min(position + kPrefetchBlockBytes, end + 1);
