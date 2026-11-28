@@ -373,16 +373,24 @@ class _PLVideoPlayerState extends State<PLVideoPlayer>
     if (away > const Duration(seconds: 20)) {
       final refreshed = plPlayerController.reloadFromScratch();
       if (refreshed != null) {
+        // reloadFromScratch 会自增代际，必须在调用之后取。
+        final gen = plPlayerController.sourceGen;
         // 重开失败、或被期间发生的切源取消，都要退回普通续播，别把人晾在暂停态。
+        // 已被切源取代时交给新源自己的 autoplay 决定，别再插一脚。
         unawaited(
           refreshed
               .then<void>((_) {
+                if (plPlayerController.sourceGen != gen) return;
                 if (plPlayerController.videoPlayerController?.state.playing !=
                     true) {
                   plPlayerController.play();
                 }
               })
-              .catchError((_) => plPlayerController.play()),
+              .catchError((_) {
+                if (plPlayerController.sourceGen == gen) {
+                  plPlayerController.play();
+                }
+              }),
         );
         return;
       }

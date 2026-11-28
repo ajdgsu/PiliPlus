@@ -699,6 +699,8 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   /// 数据源切换序号，用于丢弃被后一次调用取代的旧调用。
   int _sourceGen = 0;
 
+  int get sourceGen => _sourceGen;
+
   /// 播放中断后的重载次数；播放成功或换源时清零。
   int _reloadFailures = 0;
 
@@ -724,6 +726,10 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
 
   /// 最近一次 setDataSource 传入的响度参数，退回直连时沿用。
   Volume? _volume;
+
+  /// 重建时沿用的元数据（旋转、初始化回调）。
+  int? _rotate;
+  VoidCallback? _onInit;
 
   String get _systemProxy {
     if (!Pref.enableSystemProxy) return '';
@@ -827,6 +833,13 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   /// 排队等待上限：前一次 open 挂死时不至于把后续切换永久堵住。
   static const Duration kLoadChainTimeout = Duration(seconds: 20);
 
+  /// 超时说明上一次 open 还卡在原生侧。media_kit 的 open 共用一把 Lock，
+  /// 只让 Dart 链前进的话新 open 仍会排在挂死那次后面；command 不走那把锁，
+  /// 发 stop 让 mpv 中止挂起的 loadfile 并回包，锁才会释放。
+  void _abortHungOpen() {
+    _videoPlayerController?.command(const ['stop']);
+  }
+
   // 初始化资源。返回 false 表示排队期间已被后一次切换取代、本次没有执行。
   Future<bool> setDataSource(
     DataSource dataSource, {
@@ -867,7 +880,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     // 前一次 open 若挂死，别让后面的切换无限排队；mpv 的 open 本身是 FIFO 的，
     // 超时后并行推进也不会乱序。
     final next = _loadChain
-        .timeout(kLoadChainTimeout, onTimeout: () {})
+        .timeout(kLoadChainTimeout, onTimeout: _abortHungOpen)
         .then(
           (_) => _setDataSource(
             gen,
@@ -951,6 +964,8 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       // 在 pause 的 await 之前赋值：被取代的旧任务恢复后不会再覆盖新任务的值。
       _proxyDisabled = !allowProxy;
       _volume = volume;
+      _rotate = rotate;
+      _onInit = onInit;
       if (_videoPlayerController != null &&
           _videoPlayerController!.state.playing) {
         await pause(notify: false);
@@ -1219,7 +1234,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     // 与 setDataSource 走同一条链，避免重开与切源的两个 open 交错。
     final gen = _sourceGen;
     final next = _loadChain
-        .timeout(kLoadChainTimeout, onTimeout: () {})
+        .timeout(kLoadChainTimeout, onTimeout: _abortHungOpen)
         .then((
       _,
     ) async {
@@ -1243,10 +1258,23 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     try {
       return setDataSource(
         dataSource,
-        seekTo: position,
+        isLive: isLive,
+        seekTo: isLive ? null : position,
         autoplay: true,
         volume: _volume,
         allowProxy: !_proxyDisabled,
+        videoType: _videoType,
+        width: width,
+        height: height,
+        isVertical: _isVertical,
+        aid: _aid,
+        bvid: _bvid,
+        cid: cid,
+        epid: _epid,
+        seasonId: _seasonId,
+        pgcType: _pgcType,
+        rotate: _rotate,
+        onInit: _onInit,
       );
     } catch (e, st) {
       debugPrint('[player] reloadFromScratch threw $e\n$st');
@@ -1359,10 +1387,23 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     _proxied = false;
     await setDataSource(
       source,
-      seekTo: position,
+      isLive: isLive,
+      seekTo: isLive ? null : position,
       autoplay: true,
       volume: _volume,
       allowProxy: false,
+      videoType: _videoType,
+      width: width,
+      height: height,
+      isVertical: _isVertical,
+      aid: _aid,
+      bvid: _bvid,
+      cid: cid,
+      epid: _epid,
+      seasonId: _seasonId,
+      pgcType: _pgcType,
+      rotate: _rotate,
+      onInit: _onInit,
     );
   }
 
