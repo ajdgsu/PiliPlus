@@ -1,4 +1,4 @@
-import 'dart:async' show Completer, StreamSubscription, Timer, unawaited;
+import 'dart:async' show StreamSubscription, Timer, unawaited;
 import 'dart:convert' show ascii, utf8;
 import 'dart:io' show Platform;
 import 'dart:math' show max, min;
@@ -1215,15 +1215,12 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     if (gen != _sourceGen) return;
     await _openAt(
       player,
-      Media(video, extras: extras.isEmpty ? null : extras),
-      seekTo,
+      Media(video, start: seekTo, extras: extras.isEmpty ? null : extras),
       play: false,
     );
     // 排队超时后旧 open 可能比新源更晚返回，此时播放器里已经是新源，
     // 再按旧位置 seek 会把新源跳错地方。
     if (gen != _sourceGen) return;
-    // 先抖 Surface：seek 可能要等数据，别让画面一直挂着旧 Surface。
-    _nudgeSurface();
   }
 
   /// 打开媒体，等 demuxer 就绪后再按位置 seek。
@@ -1233,33 +1230,11 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   /// 能直接跳字节。
   Future<void> _openAt(
     Player player,
-    Media media,
-    Duration? seekTo, {
+    Media media, {
     required bool play,
   }) async {
-    final needSeek = seekTo != null && seekTo > Duration.zero;
-    await player.open(media, play: play && !needSeek);
-    if (!needSeek) return;
-    await _waitDemuxerReady(player);
-    await player.seek(seekTo);
-    if (play) await player.play();
-  }
-
-  /// 等时长解析出来（说明 demuxer 已就绪），最多等 3s。
-  Future<void> _waitDemuxerReady(Player player) async {
-    if (player.state.duration > Duration.zero) return;
-    final ready = Completer<void>();
-    final sub = player.stream.duration.listen((duration) {
-      if (duration > Duration.zero && !ready.isCompleted) ready.complete();
-    });
-    try {
-      await ready.future.timeout(
-        const Duration(seconds: 3),
-        onTimeout: () {},
-      );
-    } finally {
-      await sub.cancel();
-    }
+    await player.open(media, play: play);
+    _nudgeSurface();
   }
 
   /// open 会新建 android.view.Surface，但 controller.id 只在创建控制器时赋值
@@ -1355,13 +1330,11 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
         media = media.copyWith(uri: uri);
       }
     }
-    final position = isLive ? null : ctr.state.position;
     // 排队超时后旧重开可能还在跑：别再把旧媒体塞回去。
     if (gen != _sourceGen) return;
     _beginReopen(ctr.state.position);
     try {
-      await _openAt(ctr, media, position, play: true);
-      if (gen == _sourceGen) _nudgeSurface();
+      await _openAt(ctr, media, play: true);
     } finally {
       _endReopen();
     }

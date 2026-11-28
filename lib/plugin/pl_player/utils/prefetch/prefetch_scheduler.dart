@@ -105,12 +105,21 @@ class PrefetchScheduler {
 
   int get frontier {
     if (_readers.isEmpty) return 0;
+    // 跟着最近在动的那条 reader 走：seek 后旧连接还挂着时，取最小偏移会把
+    // 预取钉在旧位置，只能顺序读到位。
+    final active = _activeReader;
+    if (active != null) {
+      final offset = _readers[active];
+      if (offset != null) return offset;
+    }
     var value = totalSize;
     for (final offset in _readers.values) {
       if (offset < value) value = offset;
     }
     return value;
   }
+
+  int? _activeReader;
 
   int tileStart(int tile) => tile * tileBytes;
 
@@ -138,14 +147,17 @@ class PrefetchScheduler {
 
   void addReader(int readerId, int offset) {
     _readers[readerId] = offset;
+    _activeReader = readerId;
   }
 
   void updateReader(int readerId, int offset) {
     _readers[readerId] = offset;
+    _activeReader = readerId;
   }
 
   void removeReader(int readerId) {
     _readers.remove(readerId);
+    if (_activeReader == readerId) _activeReader = null;
   }
 
   bool get hasReaders => _readers.isNotEmpty;
