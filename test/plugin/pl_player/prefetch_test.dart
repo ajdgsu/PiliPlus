@@ -318,14 +318,25 @@ void main() {
       expect(end, lessThanOrEqualTo(scheduler.windowBytes));
     });
 
-    test('frontier follows the smallest reader offset', () {
+    test('frontier follows the newest reader, not the smallest', () {
       final clock = _Clock();
       final scheduler = _scheduler(total: 100 * _mb, clock: clock)
         ..addReader(1, 50 * _mb)
-        ..addReader(2, 10 * _mb);
-      expect(scheduler.frontier, 10 * _mb);
+        // seek 后新连接在更后面：旧连接还挂着也不能把预取钉在 50MB
+        ..addReader(2, 80 * _mb);
+      expect(scheduler.frontier, 80 * _mb);
+      // 旧连接被关掉后跟着剩下的 reader 走
       scheduler.removeReader(2);
       expect(scheduler.frontier, 50 * _mb);
+    });
+
+    test('frontier follows a reader that seeks backwards', () {
+      final clock = _Clock();
+      final scheduler = _scheduler(total: 100 * _mb, clock: clock)
+        ..addReader(1, 80 * _mb);
+      expect(scheduler.frontier, 80 * _mb);
+      scheduler.updateReader(1, 10 * _mb);
+      expect(scheduler.frontier, 10 * _mb);
     });
 
     test('released tiles can be claimed again', () {
