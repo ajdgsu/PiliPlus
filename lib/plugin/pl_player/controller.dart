@@ -1,4 +1,4 @@
-import 'dart:async' show StreamSubscription, Timer, unawaited;
+import 'dart:async' show Completer, StreamSubscription, Timer, unawaited;
 import 'dart:convert' show ascii, utf8;
 import 'dart:io' show Platform;
 import 'dart:math' show max, min;
@@ -1213,12 +1213,10 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     assert(!isLive || seekTo == null);
     // 排队超时后旧任务可能还在跑：别再把旧媒体塞进播放器，交给新任务。
     if (gen != _sourceGen) return;
-    await player.open(
-      Media(
-        video,
-        start: seekTo,
-        extras: extras.isEmpty ? null : extras,
-      ),
+    await _openAt(
+      player,
+      Media(video, extras: extras.isEmpty ? null : extras),
+      seekTo,
       play: false,
     );
     // 排队超时后旧 open 可能比新源更晚返回，此时播放器里已经是新源，
@@ -1226,10 +1224,41 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     if (gen != _sourceGen) return;
     // 先抖 Surface：seek 可能要等数据，别让画面一直挂着旧 Surface。
     _nudgeSurface();
-    // `--start` 是等 demuxer 就绪后才生效的，实测会从头顺序读很久；
-    // 显式再 seek 一次走的是普通 seek 路径，能立刻跳到目标位置。
-    if (seekTo != null && seekTo > Duration.zero) {
-      await player.seek(seekTo);
+  }
+
+  /// 打开媒体，等 demuxer 就绪后再按位置 seek。
+  ///
+  /// 把位置直接塞进 `--start` 时 demuxer 还没解析索引，mpv 会从头顺序读到位
+  /// （实测 39 分钟处要读 3 分钟）；等它就绪再 seek 走的是普通 seek 路径，
+  /// 能直接跳字节。
+  Future<void> _openAt(
+    Player player,
+    Media media,
+    Duration? seekTo, {
+    required bool play,
+  }) async {
+    final needSeek = seekTo != null && seekTo > Duration.zero;
+    await player.open(media, play: play && !needSeek);
+    if (!needSeek) return;
+    await _waitDemuxerReady(player);
+    await player.seek(seekTo);
+    if (play) await player.play();
+  }
+
+  /// 等时长解析出来（说明 demuxer 已就绪），最多等 3s。
+  Future<void> _waitDemuxerReady(Player player) async {
+    if (player.state.duration > Duration.zero) return;
+    final ready = Completer<void>();
+    final sub = player.stream.duration.listen((duration) {
+      if (duration > Duration.zero && !ready.isCompleted) ready.complete();
+    });
+    try {
+      await ready.future.timeout(
+        const Duration(seconds: 3),
+        onTimeout: () {},
+      );
+    } finally {
+      await sub.cancel();
     }
   }
 
@@ -1326,12 +1355,12 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
         media = media.copyWith(uri: uri);
       }
     }
-    if (!isLive) media = media.copyWith(start: ctr.state.position);
+    final position = isLive ? null : ctr.state.position;
     // 排队超时后旧重开可能还在跑：别再把旧媒体塞回去。
     if (gen != _sourceGen) return;
     _beginReopen(ctr.state.position);
     try {
-      await ctr.open(media, play: true);
+      await _openAt(ctr, media, position, play: true);
       if (gen == _sourceGen) _nudgeSurface();
     } finally {
       _endReopen();
