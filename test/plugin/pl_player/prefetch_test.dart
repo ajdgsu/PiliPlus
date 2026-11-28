@@ -349,6 +349,20 @@ void main() {
       await expectLater(wait, throwsA(isA<PrefetchAborted>()));
     });
 
+    test('a chunk crossing a tile boundary counts the next tile', () {
+      final clock = _Clock();
+      final scheduler = _scheduler(
+        total: 10 * _mb,
+        clock: clock,
+        tileBytes: 0xC8000,
+        minChunk: 0xC8000,
+      );
+      // 800000..830000 跨过 tile 0/1 的边界（819200）。
+      expect(scheduler.markWritten(800000, 30000), 30000);
+      // tile 1 的开头已经写过，不能再算一次。
+      expect(scheduler.markWritten(0xC8000, 10800), 0);
+    });
+
     test('markWritten only counts fresh bytes', () {
       final clock = _Clock();
       final scheduler = _scheduler(total: 10 * _mb, clock: clock);

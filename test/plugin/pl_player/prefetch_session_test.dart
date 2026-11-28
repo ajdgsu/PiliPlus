@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -212,12 +213,13 @@ Future<UpstreamResponse> _throwingFetch({
 }) async => throw const SocketException('boom');
 
 class _Harness {
-  _Harness(this.session, this.server, this.upstream, this.dead);
+  _Harness(this.session, this.server, this.upstream, this.dead, this.gate);
 
   final PrefetchSession session;
   final HttpServer server;
   final _Upstream upstream;
   final _Flag dead;
+  final Completer<void> gate;
 
   String get url => 'http://127.0.0.1:${server.port}/t/media.m4s';
 
@@ -229,12 +231,15 @@ class _Harness {
     bool openFailStore = false,
     bool readFailStore = false,
     bool strictRange = false,
+    bool blockFetch = false,
   }) async {
     final upstream = await _Upstream.start(empty: empty);
     upstream
       ..supportsRange = supportsRange
       ..strictRange = strictRange;
     final dead = _Flag();
+    final gate = Completer<void>();
+    if (!blockFetch) gate.complete();
     final session = PrefetchSession(
       url: upstream.url,
       headers: const {},
@@ -245,7 +250,24 @@ class _Harness {
         cooldownSeconds: 0,
         minChunkMb: 0.0625,
       ),
-      fetch: throwFetch ? _throwingFetch : _fetch,
+      fetch: throwFetch
+          ? _throwingFetch
+          : ({
+              required String url,
+              required Map<String, String> headers,
+              required int start,
+              required int? end,
+              required CancelToken cancelToken,
+            }) async {
+              await gate.future;
+              return _fetch(
+                url: url,
+                headers: headers,
+                start: start,
+                end: end,
+                cancelToken: cancelToken,
+              );
+            },
       store: openFailStore
           ? _OpenFailStore()
           : readFailStore
@@ -259,7 +281,7 @@ class _Harness {
     );
     final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     server.listen(session.handle);
-    return _Harness(session, server, upstream, dead);
+    return _Harness(session, server, upstream, dead, gate);
   }
 
   Future<void> close() async {
@@ -472,6 +494,24 @@ void main() {
     addTearDown(harness.close);
     await _get(harness.url, range: 'bytes=0-').catchError((_) => Uint8List(0));
     expect(harness.dead.value, isTrue);
+  });
+
+  test('a request in flight when the session closes still gets a reply', () async {
+    final harness = await _Harness.start(blockFetch: true);
+    addTearDown(harness.close);
+    final client = HttpClient();
+    final request = await client.getUrl(Uri.parse(harness.url));
+    request.headers.set(HttpHeaders.rangeHeader, 'bytes=0-');
+    final pending = request.close();
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+
+    final closing = harness.session.close();
+    harness.gate.complete();
+    final response = await pending;
+    expect(response.statusCode, HttpStatus.gone);
+    await response.drain<void>();
+    client.close();
+    await closing;
   });
 
   test('a dead store reports the session dead', () async {

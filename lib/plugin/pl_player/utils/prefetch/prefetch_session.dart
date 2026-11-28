@@ -148,7 +148,11 @@ class PrefetchSession {
       _touchIdle();
       return;
     }
-    if (_closed) return;
+    if (_closed) {
+      // 启动期间被关闭：必须给在途请求一个终态，否则客户端会一直挂着。
+      await _reply(request, HttpStatus.gone, 'session closed');
+      return;
+    }
     if (_startError case final status?) {
       await _reply(request, status, 'upstream $status');
       _touchIdle();
@@ -453,6 +457,9 @@ class PrefetchSession {
         } catch (error) {
           if (_closed) return;
           debugPrint('[prefetch] worker#$id connect failed: $error');
+          // 不取消的话这个 token 会一直留在 _tokens 里，连续失败会无界增长。
+          token.cancel();
+          if (identical(_workerTokens[id], token)) _workerTokens.remove(id);
           scheduler.finishRun(id, newBytes: 0);
           continue;
         }

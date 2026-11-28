@@ -803,6 +803,10 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     }
   }
 
+  /// 数据源切换串行链：两次切换并发时，后一次等前一次跑完再开始，
+  /// 否则两个 `player.open` 会交错完成，旧源可能盖掉新源。
+  Future<void> _loadChain = Future<void>.value();
+
   // 初始化资源
   Future<void> setDataSource(
     DataSource dataSource, {
@@ -831,7 +835,64 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     int? rotate,
     // 退回直连时置 false，避免再次进入代理
     bool allowProxy = true,
+  }) {
+    final gen = ++_sourceGen;
+    final next = _loadChain.then(
+      (_) => _setDataSource(
+        gen,
+        dataSource,
+        isLive: isLive,
+        autoplay: autoplay,
+        seekTo: seekTo,
+        speed: speed,
+        width: width,
+        height: height,
+        duration: duration,
+        isVertical: isVertical,
+        aid: aid,
+        bvid: bvid,
+        cid: cid,
+        epid: epid,
+        seasonId: seasonId,
+        pgcType: pgcType,
+        videoType: videoType,
+        onInit: onInit,
+        volume: volume,
+        autoFullScreenFlag: autoFullScreenFlag,
+        rotate: rotate,
+        allowProxy: allowProxy,
+      ),
+    );
+    _loadChain = next.catchError((_) {});
+    return next;
+  }
+
+  Future<void> _setDataSource(
+    int gen,
+    DataSource dataSource, {
+    bool isLive = false,
+    bool autoplay = true,
+    Duration? seekTo,
+    double speed = 1.0,
+    int? width,
+    int? height,
+    Duration? duration,
+    bool? isVertical,
+    int? aid,
+    String? bvid,
+    int? cid,
+    int? epid,
+    int? seasonId,
+    int? pgcType,
+    VideoType? videoType,
+    VoidCallback? onInit,
+    Volume? volume,
+    bool autoFullScreenFlag = false,
+    int? rotate,
+    bool allowProxy = true,
   }) async {
+    // 排队期间已被后来的切换取代，直接跳过。
+    if (gen != _sourceGen) return;
     try {
       _processing = true;
       this.isLive = isLive;
@@ -865,7 +926,6 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       }
       _proxyDisabled = !allowProxy;
       _volume = volume;
-      final gen = ++_sourceGen;
       final (playSource, tokens) = await _proxySource(dataSource);
       if (gen != _sourceGen) {
         // 已被后一次切换取代：释放本次注册的 token，且不再碰播放器。
@@ -1102,10 +1162,18 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     if (dataSource is FileSource) {
       return null;
     }
-    if (_videoPlayerController case final ctr? when (ctr.current.isNotEmpty)) {
-      return _reopen(ctr);
-    }
-    return null;
+    final ctr = _videoPlayerController;
+    if (ctr == null || ctr.current.isEmpty) return null;
+    // 与 setDataSource 走同一条链，避免重开与切源的两个 open 交错。
+    final gen = _sourceGen;
+    final next = _loadChain.then((_) async {
+      if (gen != _sourceGen) return;
+      final current = _videoPlayerController;
+      if (current == null || current.current.isEmpty) return;
+      await _reopen(current);
+    });
+    _loadChain = next.catchError((_) {});
+    return next;
   }
 
   Future<void> _reopen(Player ctr) async {
@@ -1118,6 +1186,8 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
         _proxyTokens
           ..remove(oldToken)
           ..add(_tokenOf(uri));
+        // 旧 token 已不再被引用，释放掉它的注册项，否则会一直占着名额。
+        await PrefetchProxy.instance.release(oldToken);
         media = media.copyWith(uri: uri);
       }
     }
@@ -1844,6 +1914,8 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     }
 
     _playerCount = 0;
+    // 让在途/排队的切换失效，它们会自行释放本次注册的 token。
+    _sourceGen++;
     _proxyTokens.clear();
     unawaited(PrefetchProxy.instance.dispose());
     if (removeSafeArea) {

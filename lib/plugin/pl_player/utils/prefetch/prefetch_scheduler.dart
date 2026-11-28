@@ -281,7 +281,9 @@ class PrefetchScheduler {
       }
       final block = pos ~/ kPrefetchBlockBytes;
       final blockEnd = block * kPrefetchBlockBytes + blockLength(block);
-      final take = min(end, blockEnd) - pos;
+      // 同时按片末截断：一段可以跨片，若不截断，前一片的已写长度会越过片长，
+      // 下一片的开头就不会被计入，重试时还会重复计数。
+      final take = min(min(end, blockEnd), base + tileLength(tile)) - pos;
       _blockWritten[block] += take;
       _tileWritten[tile] = relative + take;
       fresh += take;

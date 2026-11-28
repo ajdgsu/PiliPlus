@@ -123,7 +123,10 @@ class PrefetchProxy {
     final segments = parsed.pathSegments;
     if (segments.isEmpty) return uri;
     final token = segments.first;
-    if (_sessions.containsKey(token)) return uri;
+    // 首个请求可能正在建会话，此时 _sessions 还没有它，不能当成已销毁。
+    if (_sessions.containsKey(token) || _creating.containsKey(token)) {
+      return uri;
+    }
     final entry = _entries[token];
     if (entry == null) return uri;
     final server = _server;
@@ -231,6 +234,12 @@ class PrefetchProxy {
         freeBytes: () => _freeBytes(directory),
         onDead: _onDead,
       );
+      // 建会话期间可能被 release/dispose 掉（entry 已删）：别把会话塞回注册表，
+      // 否则它既不会被释放，也再没人能通过 token 找到它。
+      if (!_entries.containsKey(token)) {
+        unawaited(session.close());
+        return null;
+      }
       _sessions[token] = session;
       return session;
     } finally {
