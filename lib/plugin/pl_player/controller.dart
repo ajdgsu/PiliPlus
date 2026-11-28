@@ -1115,6 +1115,15 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       pp.setProperty("sharpen", "0.3");
       await player.setAudioTrack(AudioTrack.auto());
 
+      // 上面这些 await 期间页面可能已销毁，dispose 那时看到的还是 null，
+      // 不会再释放这个新播放器，只能在这里收掉。
+      if (_playerCount == 0) {
+        _removeListeners();
+        player.dispose();
+        _videoController = null;
+        return;
+      }
+
       _videoPlayerController = player;
       if (isAnim && superResolutionType.value != .disable) {
         await setShader();
