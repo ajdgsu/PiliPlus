@@ -278,6 +278,19 @@ class PrefetchScheduler {
     }
   }
 
+  /// 放弃本次认领但不算失败：预热响应与认领位置对不上时用，重连不吃冷却。
+  void abandonRun(int workerId) {
+    final start = _runStart.remove(workerId);
+    final end = _runEnd.remove(workerId);
+    if (start != null && end != null) {
+      for (var i = start; i <= end; i++) {
+        if (_state[i] == _claimed) _state[i] = _pending;
+      }
+    }
+    _windowBytes[workerId] = 0;
+    _nextConnectAt[workerId] = nowMs();
+  }
+
   /// 正常跑完一段。
   void completeRun(int workerId) {
     final start = _runStart.remove(workerId);

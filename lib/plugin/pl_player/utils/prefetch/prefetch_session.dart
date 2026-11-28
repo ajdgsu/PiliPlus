@@ -113,6 +113,7 @@ class PrefetchSession {
   bool _spawnPending = false;
   UpstreamResponse? _heldInitial;
   CancelToken? _heldToken;
+  int _heldStart = 0;
 
   bool get closed => _closed;
 
@@ -140,9 +141,10 @@ class PrefetchSession {
     _spawnPending = false;
     final initial = _heldInitial;
     final token = _heldToken;
+    final start = _heldStart;
     _heldInitial = null;
     _heldToken = null;
-    _spawnWorkers(initial: initial, initialToken: token);
+    _spawnWorkers(initial: initial, initialToken: token, initialStart: start);
   }
 
   String get _defaultContentType =>
@@ -342,6 +344,7 @@ class PrefetchSession {
         _spawnPending = true;
         _heldInitial = response;
         _heldToken = token;
+        _heldStart = aligned;
         return;
       }
     }
@@ -408,7 +411,11 @@ class PrefetchSession {
     }
   }
 
-  void _spawnWorkers({UpstreamResponse? initial, CancelToken? initialToken}) {
+  void _spawnWorkers({
+    UpstreamResponse? initial,
+    CancelToken? initialToken,
+    int initialStart = 0,
+  }) {
     final scheduler = _scheduler!;
     for (var id = 0; id < scheduler.effectiveMaxWorkers; id++) {
       _workers.add(
@@ -416,6 +423,7 @@ class PrefetchSession {
           id,
           initial: id == 0 ? initial : null,
           initialToken: id == 0 ? initialToken : null,
+          initialStart: initialStart,
         ),
       );
     }
@@ -459,6 +467,7 @@ class PrefetchSession {
     int id, {
     UpstreamResponse? initial,
     CancelToken? initialToken,
+    int initialStart = 0,
   }) async {
     var pending = initial;
     var pendingToken = initialToken;
@@ -474,8 +483,15 @@ class PrefetchSession {
         pending = null;
         pendingToken = null;
         _workerTokens[id] = token;
-        if (scheduler.claim(id) == null) {
+        final claimed = scheduler.claim(id);
+        // 预热响应从 initialStart 开始；认领到的不是那一片就不能直接写，
+        // 否则数据会落到错位的偏移上。
+        if (claimed == null ||
+            scheduler.tileStart(claimed) != initialStart) {
+          if (claimed != null) scheduler.abandonRun(id);
           token.cancel();
+          pending = null;
+          pendingToken = null;
           continue;
         }
       } else {
