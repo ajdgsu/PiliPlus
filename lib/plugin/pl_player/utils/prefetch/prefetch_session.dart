@@ -841,7 +841,14 @@ class PrefetchSession {
   void _touchIdle() {
     _idleTimer?.cancel();
     if (_closed) return;
-    _idleTimer = Timer(const Duration(seconds: 30), () => onIdle(this));
+    _idleTimer = Timer(const Duration(seconds: 30), () {
+      // 下游还连着（暂停、卡顿等待中）就别销毁，否则恢复时要从头重新拉。
+      if (_scheduler?.hasReaders ?? false) {
+        _touchIdle();
+        return;
+      }
+      onIdle(this);
+    });
   }
 
   void _notifyDead() {

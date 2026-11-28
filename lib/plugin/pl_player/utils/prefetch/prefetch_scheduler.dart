@@ -148,6 +148,8 @@ class PrefetchScheduler {
     _readers.remove(readerId);
   }
 
+  bool get hasReaders => _readers.isNotEmpty;
+
   /// 认领一段连续空闲片。返回起始片号；被冷却挡住或没有可认领的片时返回 null。
   int? claim(int workerId) {
     if (_closed) return null;
