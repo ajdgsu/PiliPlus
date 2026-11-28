@@ -127,6 +127,7 @@ class PrefetchScheduler {
   int get frontier => _playhead.clamp(0, totalSize);
 
   int _playhead = 0;
+  int? _lastHead;
   int? _activeReader;
   int _readerTick = 0;
   final Map<int, int> _readerTicks = {};
@@ -227,12 +228,17 @@ class PrefetchScheduler {
     // 才拿到第一个字节。起点必须对齐到 block，读端是按 block 等数据的，
     // 从 block 中间开始会让那个 block 永远凑不满。
     final headOffset = frontier ~/ kPrefetchBlockBytes * kPrefetchBlockBytes;
-    final from = headOffset > tileStart(tile) && headOffset < tileEnd(tile)
+    var from = headOffset > tileStart(tile) && headOffset < tileEnd(tile)
         ? headOffset
         : tileStart(tile);
+    // 片首还缺一段时必须从片首补起：否则每次都从播放位置重新起拉，片首
+    // 永远补不上，整片也就永远完不成。
+    if (_tileFrom[tile] > 0) from = tileStart(tile);
     final rel = from - tileStart(tile);
-    if (rel < _tileFrom[tile]) {
-      // 这次从更靠前的位置拉，之前记的「已写」不再成立。
+    // 起点不在已写区间里（首次片内认领、或 seek 跳到片内更后面）时必须挪
+    // base 并清零：已写长度是从 base 连续算的，否则中间没写的那段会被当成
+    // 已写，读出来就是稀疏文件的零字节。
+    if (rel < _tileFrom[tile] || rel > _tileFrom[tile] + _tileWritten[tile]) {
       _tileFrom[tile] = rel;
       _tileWritten[tile] = 0;
     }
@@ -351,6 +357,16 @@ class PrefetchScheduler {
     final head = frontier;
     final aheadLimit = head + prefetchWindowBytes;
     final behindLimit = head - prefetchWindowBytes ~/ 4;
+    // 位置大幅跳走（seek/重载）后，空闲 worker 的冷却已经没有意义：它们要等
+    // 满冷却才回来，新位置就白等一整个冷却。跳变时统一放开。
+    final lastHead = _lastHead;
+    if (lastHead != null &&
+        (head - lastHead).abs() > prefetchWindowBytes ~/ 2) {
+      for (final workerId in _nextConnectAt.keys.toList()) {
+        _nextConnectAt[workerId] = now;
+      }
+    }
+    _lastHead = head;
     for (final workerId in _runStart.keys.toList()) {
       // 播放位置跳走后，落在窗口外的任务不再有用：立刻断开，让 worker
       // 去认领新位置，重载才不用等旧片跑完。

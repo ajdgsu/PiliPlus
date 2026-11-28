@@ -1221,6 +1221,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       Media(video, start: seekTo, extras: extras.isEmpty ? null : extras),
       play: false,
       expectStart: seekTo,
+      gen: gen,
     );
     // 排队超时后旧 open 可能比新源更晚返回，此时播放器里已经是新源，
     // 再按旧位置 seek 会把新源跳错地方。
@@ -1236,24 +1237,59 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     Media media, {
     required bool play,
     Duration? expectStart,
+    required int gen,
   }) async {
+    _traceT0 = DateTime.now();
+    debugPrint('[pl] open start=${expectStart?.inMilliseconds} play=$play');
     await player.open(media, play: play);
+    debugPrint('[pl] opened +${_elapsed()}ms');
     _nudgeSurface();
-    if (expectStart != null && expectStart > const Duration(seconds: 3)) {
-      await _ensureStartPosition(player, expectStart);
+    if (expectStart != null && expectStart > Duration.zero) {
+      await _ensureStartPosition(player, expectStart, gen);
     }
+    debugPrint('[pl] openAt done +${_elapsed()}ms');
   }
+
+  DateTime? _traceT0;
+  int _traceCount = 0;
+  Timer? _traceTimer;
+
+  int _elapsed() =>
+      DateTime.now().difference(_traceT0 ?? DateTime.now()).inMilliseconds;
 
   /// `--start` 在 EDL 上会漏（实测约一半概率直接从头播），
   /// 等一小会儿看位置有没有到目标，没到就自己 seek 一次。
-  Future<void> _ensureStartPosition(Player player, Duration target) async {
+  Future<void> _ensureStartPosition(
+    Player player,
+    Duration target,
+    int gen,
+  ) async {
+    // 容差随目标缩小：2s 的目标即使从头播也满足「目标 - 3s」。
+    final half = target ~/ 2;
+    final tolerance = half < const Duration(seconds: 3)
+        ? half
+        : const Duration(seconds: 3);
     final deadline = DateTime.now().add(const Duration(seconds: 2));
     while (DateTime.now().isBefore(deadline)) {
-      if (player.state.position >= target - const Duration(seconds: 3)) return;
+      // 等待期间可能已经切源或销毁，别把新源跳到旧位置。
+      if (!_isCurrent(player, gen)) return;
+      final position = player.state.position;
+      if (kDebugMode) {
+        debugPrint('[pl] ensure pos=${position.inMilliseconds} +${_elapsed()}ms');
+      }
+      // 已经到目标就没事；位置离开 0 说明 mpv 在从头播，立刻补一次 seek。
+      // 停在 0 多半只是还在 seek/缓冲，再等一会儿，别白做一次重复 seek。
+      if (position >= target - tolerance) return;
+      if (position > Duration.zero) break;
       await Future<void>.delayed(const Duration(milliseconds: 100));
     }
+    if (!_isCurrent(player, gen)) return;
+    debugPrint('[pl] fallback seek ${target.inMilliseconds} +${_elapsed()}ms');
     await player.seek(target);
   }
+
+  bool _isCurrent(Player player, int gen) =>
+      gen == _sourceGen && identical(player, _videoPlayerController);
 
   /// open 会新建 android.view.Surface，但 controller.id 只在创建控制器时赋值
   /// 一次，不抖一下的话控件还挂在已被销毁的旧 Surface 上（黑屏）。
@@ -1355,7 +1391,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     if (gen != _sourceGen) return;
     _beginReopen(ctr.state.position);
     try {
-      await _openAt(ctr, media, play: true, expectStart: startPos);
+      await _openAt(ctr, media, play: true, expectStart: startPos, gen: gen);
     } finally {
       _endReopen();
     }
@@ -1518,6 +1554,16 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   void _startListeners(NativePlayer player) {
     assert(_subscriptions == null);
     final stream = player.stream;
+    _traceTimer ??= Timer.periodic(const Duration(seconds: 1), (_) {
+      if (!kDebugMode) return;
+      final p = _videoPlayerController;
+      debugPrint(
+        '[pl] state status=${playerStatus.name} '
+        'pos=${p?.state.position.inMilliseconds} '
+        'playing=${p?.state.playing} buf=${isBuffering.value} '
+        'dur=${p?.state.duration.inMilliseconds}',
+      );
+    });
     _subscriptions = [
       /// playing
       stream.playing.listen((bool playing) {
@@ -1579,6 +1625,10 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
 
       /// position
       stream.position.listen((Duration position) {
+        if (kDebugMode &&
+            (_traceCount++ < 10 || _traceCount % 10 == 0)) {
+          debugPrint('[pl] pos=${position.inMilliseconds} +${_elapsed()}ms');
+        }
         // 原地重开时 `open` 会先复位成 0，等真正的起点位置再更新。
         if (_reopening && position == Duration.zero) return;
         // 位置真的往前走了才算重开成功：`open(play: true)` 自己就会发
@@ -1613,6 +1663,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
         buffered.value = buffer.inSeconds;
       }),
       stream.buffering.listen((bool buffering) {
+        debugPrint('[pl] buffering=$buffering +${_elapsed()}ms');
         isBuffering.value = buffering;
         if (!playerStatus.isCompleted) {
           _stopWakeLockTimer();
@@ -2169,6 +2220,8 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     _reloadTimer?.cancel();
     _reloadTimer = null;
     _reloadScheduled = false;
+    _traceTimer?.cancel();
+    _traceTimer = null;
     _proxyTokens.clear();
     unawaited(PrefetchProxy.instance.dispose());
     if (removeSafeArea) {

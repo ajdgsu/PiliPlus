@@ -298,6 +298,50 @@ void main() {
       );
     });
 
+    test('a run starting mid tile leaves the prefix to a later claim', () {
+      final clock = _Clock();
+      final scheduler = _scheduler(total: 10 * _mb, clock: clock, cooldown: 0)
+        ..addReader(1, _mb + kPrefetchBlockBytes);
+      expect(scheduler.claim(0), 1);
+      expect(scheduler.runFromOf(0), _mb + kPrefetchBlockBytes);
+      // 只把片尾写满，片首那 64 KiB 没人写。
+      scheduler
+        ..markWritten(_mb + kPrefetchBlockBytes, _mb - kPrefetchBlockBytes)
+        ..completeRun(0);
+      // 片首还是洞，不能算完成。
+      expect(scheduler.isTileWritten(1), isFalse);
+      expect(scheduler.waitRange(_mb, _mb + kPrefetchBlockBytes), isNotNull);
+      // 下一次认领必须回到片首补前缀，不能又从播放位置起拉。
+      expect(scheduler.claim(0), 1);
+      expect(scheduler.runFromOf(0), _mb);
+      scheduler
+        ..markWritten(_mb, _mb)
+        ..completeRun(0);
+      expect(scheduler.isTileWritten(1), isTrue);
+      expect(scheduler.waitRange(_mb, _mb + kPrefetchBlockBytes), isNull);
+    });
+
+    test('a seek past the written part of a tile is not counted as written', () {
+      final clock = _Clock();
+      final scheduler = _scheduler(total: 10 * _mb, clock: clock, cooldown: 0)
+        ..addReader(1, 0);
+      expect(scheduler.claim(0), 0);
+      scheduler
+        ..markWritten(0, 200 * 1024)
+        ..abandonRun(0)
+        // 跳到片内更后面：中间那段还没写，不能算已写。
+        ..addReader(2, 0xE0000)
+        ..claim(0);
+      expect(scheduler.runFromOf(0), 0xE0000);
+      scheduler
+        ..markWritten(0xE0000, _mb - 0xE0000)
+        ..completeRun(0);
+      expect(scheduler.isTileWritten(0), isFalse);
+      // 下一次认领回到片首补那段。
+      expect(scheduler.claim(0), 0);
+      expect(scheduler.runFromOf(0), 0);
+    });
+
     test('reviveFailed makes a failed tile claimable again', () {
       final clock = _Clock();
       final scheduler = _scheduler(total: 10 * _mb, clock: clock, cooldown: 0);
@@ -357,6 +401,37 @@ void main() {
       // seek 到 60MB：不该再从 0 往后顺序认领
       scheduler.updateReader(1, 60 * _mb);
       expect(scheduler.claim(1), 60);
+    });
+
+    test('a seek clears the cooldown of idle workers', () {
+      final clock = _Clock();
+      final scheduler = _scheduler(total: 100 * _mb, clock: clock)
+        ..addReader(1, 0)
+        ..claim(0)
+        ..completeRun(0)
+        ..tick();
+      expect(scheduler.cooldownLeft(0), 5000);
+      // 大幅 seek 后不该再等冷却，否则新位置要白等一整段。
+      scheduler
+        ..updateReader(1, 60 * _mb)
+        ..tick();
+      expect(scheduler.cooldownLeft(0), 0);
+      expect(scheduler.claim(0), 60);
+    });
+
+    test('a small move keeps the cooldown', () {
+      final clock = _Clock();
+      final scheduler = _scheduler(total: 100 * _mb, clock: clock)
+        ..addReader(1, 0)
+        ..claim(0)
+        ..completeRun(0)
+        ..tick();
+      clock.advance(500);
+      // 正常播放推进只有几百 KB，不该放开冷却。
+      scheduler
+        ..updateReader(1, _mb)
+        ..tick();
+      expect(scheduler.cooldownLeft(0), greaterThan(0));
     });
 
     test('aborts runs left behind by a seek', () {

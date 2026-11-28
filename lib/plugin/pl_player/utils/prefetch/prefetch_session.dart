@@ -438,7 +438,17 @@ class PrefetchSession {
   void _onTick() {
     final scheduler = _scheduler;
     if (scheduler == null || _closed) return;
+    if (kDebugMode) {
+      debugPrint(
+        '[prefetch/${kind.name}] tick head=${scheduler.frontier} '
+        'active=${_workerTokens.length}',
+      );
+    }
     for (final id in scheduler.tick()) {
+      debugPrint(
+        '[prefetch/${kind.name}] preempt worker#$id '
+        'head=${scheduler.frontier}',
+      );
       _abortWorker(id);
     }
     // 每 2 秒打一次并发状态，仅 debug 构建，便于真机确认确实在并发拉流。
@@ -495,10 +505,14 @@ class PrefetchSession {
           continue;
         }
       } else {
-        final wait = scheduler.cooldownLeft(id);
-        if (wait > 0) {
-          await Future<void>.delayed(Duration(milliseconds: wait));
+        // 冷却分段睡：seek 把冷却提前放开时能立刻回来，不用等满整段。
+        var wait = scheduler.cooldownLeft(id);
+        while (wait > 0) {
+          await Future<void>.delayed(
+            Duration(milliseconds: wait < 200 ? wait : 200),
+          );
           if (_closed) return;
+          wait = scheduler.cooldownLeft(id);
         }
         if (scheduler.claim(id) == null) {
           await Future<void>.delayed(const Duration(milliseconds: 250));
@@ -635,9 +649,18 @@ class PrefetchSession {
     final end = scheduler.tileEnd(runEnd);
     var skip = response.statusCode == HttpStatus.ok ? position : 0;
     var newBytes = 0;
+    final t0 = DateTime.now();
+    var first = true;
     try {
       await for (final chunk in response.stream) {
         if (_closed || position >= end) break;
+        if (first) {
+          first = false;
+          debugPrint(
+            '[prefetch/${kind.name}] worker#$id first byte '
+            '+${DateTime.now().difference(t0).inMilliseconds}ms',
+          );
+        }
         var data = chunk;
         if (skip > 0) {
           if (data.length <= skip) {
@@ -715,8 +738,16 @@ class PrefetchSession {
     }
 
     final readerId = ++_readerSeq;
+    final before = scheduler.frontier;
     scheduler.addReader(readerId, start);
-    debugPrint('[prefetch/${kind.name}] reader#$readerId open start=$start');
+    debugPrint(
+      '[prefetch/${kind.name}] reader#$readerId open start=$start '
+      'frontier=${scheduler.frontier}',
+    );
+    // seek 跳得远时立刻抢占，别等下一次 tick，首帧能早一个 tick 出来。
+    if ((scheduler.frontier - before).abs() > scheduler.windowBytes ~/ 2) {
+      _onTick();
+    }
     var cancelled = false;
     unawaited(
       response.done.then<void>(
