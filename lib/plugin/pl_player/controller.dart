@@ -1226,16 +1226,19 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     if (seekTo != null && seekTo > Duration.zero) {
       await player.seek(seekTo);
     }
-    // open 会新建 android.view.Surface，但 controller.id 只在创建控制器时赋值
-    // 一次，不抖一下的话控件还挂在已被销毁的旧 Surface 上（黑屏）。
+    _nudgeSurface();
+  }
+
+  /// open 会新建 android.view.Surface，但 controller.id 只在创建控制器时赋值
+  /// 一次，不抖一下的话控件还挂在已被销毁的旧 Surface 上（黑屏）。
+  void _nudgeSurface() {
     final videoController = _videoController;
-    if (videoController != null) {
-      final id = videoController.id.value;
-      videoController.id.value = null;
-      unawaited(
-        Future<void>.delayed(Duration.zero, () => videoController.id.value = id),
-      );
-    }
+    if (videoController == null) return;
+    final id = videoController.id.value;
+    videoController.id.value = null;
+    unawaited(
+      Future<void>.delayed(Duration.zero, () => videoController.id.value = id),
+    );
   }
 
   Future<void>? refreshPlayer() {
@@ -1325,6 +1328,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     _beginReopen(ctr.state.position);
     try {
       await ctr.open(media, play: true);
+      _nudgeSurface();
     } finally {
       _endReopen();
     }
