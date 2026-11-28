@@ -1223,11 +1223,10 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     if (gen != _sourceGen) return;
   }
 
-  /// 打开媒体，等 demuxer 就绪后再按位置 seek。
+  /// 打开媒体并抖一下 Surface。
   ///
-  /// 把位置直接塞进 `--start` 时 demuxer 还没解析索引，mpv 会从头顺序读到位
-  /// （实测 39 分钟处要读 3 分钟）；等它就绪再 seek 走的是普通 seek 路径，
-  /// 能直接跳字节。
+  /// 位置走 `Media.start`：mpv 会把它当成一次普通 seek 在 demuxer 就绪后执行，
+  /// 不会从头顺序读。
   Future<void> _openAt(
     Player player,
     Media media, {
@@ -1330,6 +1329,8 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
         media = media.copyWith(uri: uri);
       }
     }
+    // 重开要带当前位置：`current.last` 是最初打开时的 Media，start 通常是空的。
+    if (!isLive) media = media.copyWith(start: ctr.state.position);
     // 排队超时后旧重开可能还在跑：别再把旧媒体塞回去。
     if (gen != _sourceGen) return;
     _beginReopen(ctr.state.position);
