@@ -135,6 +135,9 @@ class PrefetchProxy {
     final token = segments.first;
     // 首个请求可能正在建会话，此时 _sessions 还没有它，不能当成已销毁。
     if (_creating.containsKey(token)) return uri;
+    // 先取 entry：配置变化时下面会把它删掉，但仍要用它构造新 token 的 URL。
+    final entry = _entries[token];
+    if (entry == null) return uri;
     if (_sessions[token] case final session?) {
       // 设置改过就换新会话，否则旧参数会一直用到会话自然销毁。
       if (session.config == PrefetchConfig.fromPrefs()) return uri;
@@ -143,8 +146,6 @@ class PrefetchProxy {
       // 旧 token 已不再被控制器持有，注册项也一并丢掉，否则它还能按旧配置复活。
       _entries.remove(token);
     }
-    final entry = _entries[token];
-    if (entry == null) return uri;
     final server = _server;
     if (server == null) return uri;
     final fresh = _newToken();
