@@ -1220,6 +1220,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       player,
       Media(video, start: seekTo, extras: extras.isEmpty ? null : extras),
       play: false,
+      expectStart: seekTo,
     );
     // 排队超时后旧 open 可能比新源更晚返回，此时播放器里已经是新源，
     // 再按旧位置 seek 会把新源跳错地方。
@@ -1234,9 +1235,24 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     Player player,
     Media media, {
     required bool play,
+    Duration? expectStart,
   }) async {
     await player.open(media, play: play);
     _nudgeSurface();
+    if (expectStart != null && expectStart > const Duration(seconds: 3)) {
+      await _ensureStartPosition(player, expectStart);
+    }
+  }
+
+  /// `--start` 在 EDL 上会漏（实测约一半概率直接从头播），
+  /// 等一小会儿看位置有没有到目标，没到就自己 seek 一次。
+  Future<void> _ensureStartPosition(Player player, Duration target) async {
+    final deadline = DateTime.now().add(const Duration(seconds: 2));
+    while (DateTime.now().isBefore(deadline)) {
+      if (player.state.position >= target - const Duration(seconds: 3)) return;
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+    }
+    await player.seek(target);
   }
 
   /// open 会新建 android.view.Surface，但 controller.id 只在创建控制器时赋值
@@ -1333,12 +1349,13 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       }
     }
     // 重开要带当前位置：`current.last` 是最初打开时的 Media，start 通常是空的。
-    if (!isLive) media = media.copyWith(start: ctr.state.position);
+    final startPos = isLive ? null : ctr.state.position;
+    if (startPos != null) media = media.copyWith(start: startPos);
     // 排队超时后旧重开可能还在跑：别再把旧媒体塞回去。
     if (gen != _sourceGen) return;
     _beginReopen(ctr.state.position);
     try {
-      await _openAt(ctr, media, play: true);
+      await _openAt(ctr, media, play: true, expectStart: startPos);
     } finally {
       _endReopen();
     }

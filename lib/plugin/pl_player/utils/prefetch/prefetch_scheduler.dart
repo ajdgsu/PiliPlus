@@ -56,6 +56,10 @@ class PrefetchScheduler {
        _tileWritten = List<int>.filled(
          (totalSize + tileBytes - 1) ~/ tileBytes,
          0,
+       ),
+       _tileFrom = List<int>.filled(
+         (totalSize + tileBytes - 1) ~/ tileBytes,
+         0,
        ) {
     // 整段比最小分片还小时只开一个 worker，避免 1KB 也并发。
     effectiveMaxWorkers = totalSize < minChunkBytes ? 1 : maxWorkers;
@@ -95,6 +99,10 @@ class PrefetchScheduler {
   final List<int> _blockWritten;
   final List<Completer<void>?> _blockWaiters;
   final List<int> _tileWritten;
+  /// 片内仍缺的前缀长度。seek 落在片中间时，worker 从播放位置起拉，
+  /// 片首那段要等后续认领补回来。
+  final List<int> _tileFrom;
+  final Map<int, int> _runFrom = {};
 
   final Map<int, int> _nextConnectAt = {};
   final Map<int, int> _connectAt = {};
@@ -144,6 +152,9 @@ class PrefetchScheduler {
   }
 
   int? runStartOf(int workerId) => _runStart[workerId];
+
+  /// 本次认领的实际起始字节（可能落在片中间）。
+  int? runFromOf(int workerId) => _runFrom[workerId];
 
   int? runEndOf(int workerId) => _runEnd[workerId];
 
@@ -212,6 +223,21 @@ class PrefetchScheduler {
       }
     }
 
+    // 首片从播放位置开始拉：否则 seek 落在片尾时，读端要等整片下载完
+    // 才拿到第一个字节。起点必须对齐到 block，读端是按 block 等数据的，
+    // 从 block 中间开始会让那个 block 永远凑不满。
+    final headOffset = frontier ~/ kPrefetchBlockBytes * kPrefetchBlockBytes;
+    final from = headOffset > tileStart(tile) && headOffset < tileEnd(tile)
+        ? headOffset
+        : tileStart(tile);
+    final rel = from - tileStart(tile);
+    if (rel < _tileFrom[tile]) {
+      // 这次从更靠前的位置拉，之前记的「已写」不再成立。
+      _tileFrom[tile] = rel;
+      _tileWritten[tile] = 0;
+    }
+    _runFrom[workerId] = from;
+
     for (var i = tile; i <= end; i++) {
       _state[i] = _claimed;
     }
@@ -248,6 +274,7 @@ class PrefetchScheduler {
   void finishRun(int workerId, {required int newBytes, int? retryAfterMs}) {
     final start = _runStart.remove(workerId);
     final end = _runEnd.remove(workerId);
+    _runFrom.remove(workerId);
     if (start != null && end != null) {
       for (var i = start; i <= end; i++) {
         if (_state[i] == _claimed) _state[i] = _pending;
@@ -282,6 +309,7 @@ class PrefetchScheduler {
   void abandonRun(int workerId) {
     final start = _runStart.remove(workerId);
     final end = _runEnd.remove(workerId);
+    _runFrom.remove(workerId);
     if (start != null && end != null) {
       for (var i = start; i <= end; i++) {
         if (_state[i] == _claimed) _state[i] = _pending;
@@ -295,11 +323,15 @@ class PrefetchScheduler {
   void completeRun(int workerId) {
     final start = _runStart.remove(workerId);
     final end = _runEnd.remove(workerId);
+    _runFrom.remove(workerId);
     if (start != null && end != null) {
       for (var i = start; i <= end; i++) {
         if (_state[i] != _claimed) continue;
-        // 只有整片都真正写进去了才算完成，否则读端会永远等一个没人再认领的洞。
-        _state[i] = _tileWritten[i] >= tileLength(i) ? _written : _pending;
+        // 只有整片（含片首前缀）都真正写进去了才算完成，
+        // 否则读端会永远等一个没人再认领的洞。
+        _state[i] = _tileFrom[i] == 0 && _tileWritten[i] >= tileLength(i)
+            ? _written
+            : _pending;
       }
     }
     _windowBytes[workerId] = 0;
@@ -355,7 +387,7 @@ class PrefetchScheduler {
     var fresh = 0;
     while (pos < end) {
       final tile = pos ~/ tileBytes;
-      final base = tileStart(tile);
+      final base = tileStart(tile) + _tileFrom[tile];
       final covered = _tileWritten[tile];
       final relative = pos - base;
       if (relative < covered) {
@@ -366,7 +398,8 @@ class PrefetchScheduler {
       final blockEnd = block * kPrefetchBlockBytes + blockLength(block);
       // 同时按片末截断：一段可以跨片，若不截断，前一片的已写长度会越过片长，
       // 下一片的开头就不会被计入，重试时还会重复计数。
-      final take = min(min(end, blockEnd), base + tileLength(tile)) - pos;
+      // 片末要按片本身的边界算：base 已经被前缀偏移挪过了。
+      final take = min(min(end, blockEnd), tileEnd(tile)) - pos;
       _blockWritten[block] += take;
       _tileWritten[tile] = relative + take;
       fresh += take;

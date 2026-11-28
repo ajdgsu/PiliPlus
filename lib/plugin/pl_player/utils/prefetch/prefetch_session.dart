@@ -317,7 +317,7 @@ class PrefetchSession {
           return;
         }
         debugPrint(
-          '[prefetch] start size=$total threads=${config.threads} '
+          '[prefetch/${kind.name}] start size=$total threads=${config.threads} '
           'tile=$tile minChunk=${config.minChunkBytes}',
         );
         if (!_storeOpened) {
@@ -458,7 +458,7 @@ class PrefetchSession {
   void _abortWorker(int id) {
     final token = _workerTokens[id];
     if (token != null && !token.isCancelled) {
-      debugPrint('[prefetch] worker#$id abort (slow)');
+      debugPrint('[prefetch/${kind.name}] worker#$id abort (slow)');
       token.cancel();
     }
   }
@@ -487,7 +487,7 @@ class PrefetchSession {
         // 预热响应从 initialStart 开始；认领到的不是那一片就不能直接写，
         // 否则数据会落到错位的偏移上。
         if (claimed == null ||
-            scheduler.tileStart(claimed) != initialStart) {
+            scheduler.runFromOf(id) != initialStart) {
           if (claimed != null) scheduler.abandonRun(id);
           token.cancel();
           pending = null;
@@ -505,12 +505,12 @@ class PrefetchSession {
           continue;
         }
         final runEnd = scheduler.runEndOf(id)!;
-        final from = scheduler.tileStart(scheduler.runStartOf(id)!);
+        final from = scheduler.runFromOf(id)!;
         // tileEnd 是排他末位，HTTP Range 要的是闭区间末位。
         final to = scheduler.tileEnd(runEnd) - 1;
         token = _newToken();
         _workerTokens[id] = token;
-        debugPrint('[prefetch] worker#$id GET bytes=$from-$to');
+        debugPrint('[prefetch/${kind.name}] worker#$id GET bytes=$from-$to');
         try {
           response = await fetch(
             url: url,
@@ -521,7 +521,7 @@ class PrefetchSession {
           );
         } catch (error) {
           if (_closed) return;
-          debugPrint('[prefetch] worker#$id connect failed: $error');
+          debugPrint('[prefetch/${kind.name}] worker#$id connect failed: $error');
           // 不取消的话这个 token 会一直留在 _tokens 里，连续失败会无界增长。
           token.cancel();
           if (identical(_workerTokens[id], token)) _workerTokens.remove(id);
@@ -530,7 +530,7 @@ class PrefetchSession {
         }
         if (response.statusCode == HttpStatus.tooManyRequests) {
           final wait = _retryAfterMs(response.retryAfter);
-          debugPrint('[prefetch] worker#$id 429 wait=${wait}ms');
+          debugPrint('[prefetch/${kind.name}] worker#$id 429 wait=${wait}ms');
           // 丢弃响应前先断开，否则重复 429 会一直占着上游连接。
           token.cancel();
           scheduler.finishRun(id, newBytes: 0, retryAfterMs: wait);
@@ -616,7 +616,7 @@ class PrefetchSession {
     if (response.statusCode != HttpStatus.ok) return false;
     final length = response.contentLength;
     if (length != null && length != _size) {
-      debugPrint('[prefetch] worker#$id 200 length=$length want=$_size');
+      debugPrint('[prefetch/${kind.name}] worker#$id 200 length=$length want=$_size');
       return false;
     }
     return true;
@@ -631,7 +631,7 @@ class PrefetchSession {
     final runStart = scheduler.runStartOf(id);
     final runEnd = scheduler.runEndOf(id);
     if (runStart == null || runEnd == null) return;
-    var position = scheduler.tileStart(runStart);
+    var position = scheduler.runFromOf(id) ?? scheduler.tileStart(runStart);
     final end = scheduler.tileEnd(runEnd);
     var skip = response.statusCode == HttpStatus.ok ? position : 0;
     var newBytes = 0;
@@ -716,6 +716,7 @@ class PrefetchSession {
 
     final readerId = ++_readerSeq;
     scheduler.addReader(readerId, start);
+    debugPrint('[prefetch/${kind.name}] reader#$readerId open start=$start');
     var cancelled = false;
     unawaited(
       response.done.then<void>(
@@ -780,6 +781,7 @@ class PrefetchSession {
       }
       await _abortResponse(response);
     } finally {
+      debugPrint('[prefetch/${kind.name}] reader#$readerId close');
       scheduler.removeReader(readerId);
       if (_storeDead) {
         _notifyDead();
