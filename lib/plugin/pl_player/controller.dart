@@ -1221,6 +1221,21 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       ),
       play: false,
     );
+    // `--start` 是等 demuxer 就绪后才生效的，实测会从头顺序读很久；
+    // 显式再 seek 一次走的是普通 seek 路径，能立刻跳到目标位置。
+    if (seekTo != null && seekTo > Duration.zero) {
+      await player.seek(seekTo);
+    }
+    // open 会新建 android.view.Surface，但 controller.id 只在创建控制器时赋值
+    // 一次，不抖一下的话控件还挂在已被销毁的旧 Surface 上（黑屏）。
+    final videoController = _videoController;
+    if (videoController != null) {
+      final id = videoController.id.value;
+      videoController.id.value = null;
+      unawaited(
+        Future<void>.delayed(Duration.zero, () => videoController.id.value = id),
+      );
+    }
   }
 
   Future<void>? refreshPlayer() {
