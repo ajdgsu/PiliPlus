@@ -177,6 +177,12 @@ class PrefetchSession {
       _startError ??= HttpStatus.badGateway;
     }
     final response = request.response;
+    if (_closed) {
+      // 探测期间被关闭：与 GET 一样给终态，别回一个已经作废的 200。
+      response.statusCode = HttpStatus.gone;
+      await response.close();
+      return;
+    }
     if (_startError case final status?) {
       response.statusCode = status;
       await response.close();

@@ -175,6 +175,9 @@ class Request {
     return (http11Adapter, connectionManager);
   }
 
+  /// 代理配置在运行期变化后重建连接池（网络变化走同一路径）。
+  static void resetAdapters() => _resetAdaptersForNetworkChange();
+
   @pragma('vm:notify-debugger-on-exception')
   static void _resetAdaptersForNetworkChange() {
     try {

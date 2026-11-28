@@ -807,6 +807,9 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   /// 否则两个 `player.open` 会交错完成，旧源可能盖掉新源。
   Future<void> _loadChain = Future<void>.value();
 
+  /// 排队等待上限：前一次 open 挂死时不至于把后续切换永久堵住。
+  static const Duration kLoadChainTimeout = Duration(seconds: 20);
+
   // 初始化资源
   Future<void> setDataSource(
     DataSource dataSource, {
@@ -837,7 +840,9 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     bool allowProxy = true,
   }) {
     final gen = ++_sourceGen;
-    final next = _loadChain.then(
+    // 前一次 open 若挂死，别让后面的切换无限排队；mpv 的 open 本身是 FIFO 的，
+    // 超时后并行推进也不会乱序。
+    final next = _loadChain.timeout(kLoadChainTimeout, onTimeout: () {}).then(
       (_) => _setDataSource(
         gen,
         dataSource,
@@ -938,9 +943,8 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       _proxied = tokens.isNotEmpty;
       // 配置Player 音轨、字幕等等
       await _createVideoController(playSource, seekTo, volume, rotate);
-      // 已被后一次切换取代：别再写 position / duration / dataStatus。
-      if (gen != _sourceGen) return;
 
+      // 页面在创建期间销毁：刚挂上的播放器没人管，必须在这里收掉。
       if (_playerCount == 0) {
         _removeListeners();
         _videoPlayerController?.dispose();
@@ -948,6 +952,8 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
         _videoController = null;
         return;
       }
+      // 已被后一次切换取代：别再写 position / duration / dataStatus。
+      if (gen != _sourceGen) return;
 
       updateDuration(duration ?? _videoPlayerController!.state.duration);
       position.value = buffered.value = seekTo?.inSeconds ?? 0;
@@ -1166,7 +1172,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     if (ctr == null || ctr.current.isEmpty) return null;
     // 与 setDataSource 走同一条链，避免重开与切源的两个 open 交错。
     final gen = _sourceGen;
-    final next = _loadChain.then((_) async {
+    final next = _loadChain.timeout(kLoadChainTimeout, onTimeout: () {}).then((_) async {
       if (gen != _sourceGen) return;
       final current = _videoPlayerController;
       if (current == null || current.current.isEmpty) return;

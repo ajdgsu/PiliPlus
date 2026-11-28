@@ -57,4 +57,16 @@ class PrefetchConfig {
   }
 
   bool get enabled => threads > 1;
+
+  @override
+  bool operator ==(Object other) =>
+      other is PrefetchConfig &&
+      other.threads == threads &&
+      other.minSpeedBytesPerSec == minSpeedBytesPerSec &&
+      other.cooldownMs == cooldownMs &&
+      other.minChunkBytes == minChunkBytes;
+
+  @override
+  int get hashCode =>
+      Object.hash(threads, minSpeedBytesPerSec, cooldownMs, minChunkBytes);
 }

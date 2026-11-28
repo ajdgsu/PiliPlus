@@ -8,6 +8,7 @@ import 'package:PiliPlus/plugin/pl_player/utils/prefetch/prefetch_config.dart';
 import 'package:PiliPlus/plugin/pl_player/utils/prefetch/prefetch_session.dart';
 import 'package:PiliPlus/plugin/pl_player/utils/prefetch/tile_store.dart';
 import 'package:PiliPlus/utils/extension/string_ext.dart';
+import 'package:PiliPlus/utils/storage_pref.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:path/path.dart' as p;
@@ -37,6 +38,9 @@ class PrefetchProxy {
   final _random = Random.secure();
 
   String? _directory;
+
+  /// 上次注册时的系统代理配置，用于发现运行期改动。
+  String? _proxySignature;
 
   Future<HttpServer?> _ensureServer() {
     final server = _server;
@@ -103,6 +107,12 @@ class PrefetchProxy {
     required Map<String, String> headers,
     required MediaKind kind,
   }) async {
+    // 连接池只在启动时读过一次代理配置，运行期改了要重建，否则预取会走旧代理。
+    final proxy = '${Pref.enableSystemProxy}|'
+        '${Pref.systemProxyHost}|${Pref.systemProxyPort}';
+    final proxyChanged = _proxySignature != null && _proxySignature != proxy;
+    _proxySignature = proxy;
+    if (proxyChanged) Request.resetAdapters();
     final server = await _ensureServer();
     if (server == null) return null;
     // 目录在首次请求时才用；这里先探一次，让注册阶段就能失败并退回直连，
@@ -124,8 +134,12 @@ class PrefetchProxy {
     if (segments.isEmpty) return uri;
     final token = segments.first;
     // 首个请求可能正在建会话，此时 _sessions 还没有它，不能当成已销毁。
-    if (_sessions.containsKey(token) || _creating.containsKey(token)) {
-      return uri;
+    if (_creating.containsKey(token)) return uri;
+    if (_sessions[token] case final session?) {
+      // 设置改过就换新会话，否则旧参数会一直用到会话自然销毁。
+      if (session.config == PrefetchConfig.fromPrefs()) return uri;
+      _sessions.remove(token);
+      unawaited(session.close());
     }
     final entry = _entries[token];
     if (entry == null) return uri;

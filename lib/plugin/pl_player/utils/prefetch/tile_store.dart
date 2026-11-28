@@ -29,8 +29,17 @@ class FileTileStore implements TileStore {
   Future<void> open(int size) async {
     final file = File(path);
     await file.parent.create(recursive: true);
-    _writer = await file.open(mode: FileMode.write);
-    _reader = await file.open(mode: FileMode.read);
+    final writer = await file.open(mode: FileMode.write);
+    try {
+      _reader = await file.open(mode: FileMode.read);
+      _writer = writer;
+    } catch (_) {
+      // 读句柄开不出来时别把写句柄留在外面。
+      try {
+        await writer.close();
+      } catch (_) {}
+      rethrow;
+    }
   }
 
   @override
@@ -51,10 +60,17 @@ class FileTileStore implements TileStore {
 
   @override
   Future<void> close({required bool delete}) async {
-    final writer = _writer;
-    final reader = _reader;
-    _writer = null;
-    _reader = null;
+    // 先等排队的读写跑完再收句柄，否则在途的 read/write 会撞上已关闭的句柄。
+    final writer = await _writeLock.synchronized(() {
+      final handle = _writer;
+      _writer = null;
+      return handle;
+    });
+    final reader = await _readLock.synchronized(() {
+      final handle = _reader;
+      _reader = null;
+      return handle;
+    });
     try {
       await writer?.close();
     } catch (_) {}
