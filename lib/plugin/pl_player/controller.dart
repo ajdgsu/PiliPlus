@@ -1618,7 +1618,8 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
             //tcp: ffurl_read returned 0xdfb9b0bb
             //tcp: ffurl_read returned 0xffffff99
             event.startsWith('tcp: ffurl_read returned ') ||
-            // 代理侧取不到目标片时 demuxer 会一直 seek 失败，重开才能恢复
+            // 读流中断：demuxer 会一直重试失败，只能重开
+            event.startsWith('http: Error reading HTTP response') ||
             event.startsWith('Seek failed')) {
           EasyThrottle.throttle(
             'controllerStream.error.listen',
