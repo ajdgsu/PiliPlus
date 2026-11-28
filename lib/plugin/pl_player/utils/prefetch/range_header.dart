@@ -22,7 +22,9 @@ class SuffixRange extends RangeSpec {
 RangeSpec? parseRangeHeader(String? value) {
   if (value == null) return null;
   final raw = value.trim();
-  if (!raw.startsWith('bytes=')) return null;
+  if (raw.length < 6 || raw.substring(0, 6).toLowerCase() != 'bytes=') {
+    return null;
+  }
   final spec = raw.substring(6).trim();
   if (spec.isEmpty || spec.contains(',')) return null;
   final dash = spec.indexOf('-');

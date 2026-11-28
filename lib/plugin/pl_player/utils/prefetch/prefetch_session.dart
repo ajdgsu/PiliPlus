@@ -675,12 +675,12 @@ class PrefetchSession {
         // 让 frontier 跟着读取位置走，预取窗口才能跟着播放推进。
         scheduler.updateReader(readerId, position);
       }
-      await response.close();
+      await response.close().timeout(_passthroughIdle);
     } on PrefetchFailed {
       // 放弃的片重新排队，让 worker 再试，避免会话余下生命周期永久读不出。
       scheduler.reviveFailed();
       try {
-        await response.close();
+        await response.close().timeout(_passthroughIdle);
       } catch (_) {}
     } catch (error) {
       // 临时文件被清掉时读会抛 FileSystemException：整条会话作废，让下一个
@@ -691,7 +691,7 @@ class PrefetchSession {
         _notifyDead();
       }
       try {
-        await response.close();
+        await response.close().timeout(_passthroughIdle);
       } catch (_) {}
     } finally {
       scheduler.removeReader(readerId);
@@ -745,10 +745,10 @@ class PrefetchSession {
         response.add(chunk);
         await response.flush().timeout(_passthroughIdle);
       }
-      await response.close();
+      await response.close().timeout(_passthroughIdle);
     } catch (_) {
       try {
-        await response.close();
+        await response.close().timeout(_passthroughIdle);
       } catch (_) {}
     } finally {
       if (!token.isCancelled) token.cancel();

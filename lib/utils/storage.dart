@@ -90,9 +90,14 @@ abstract final class GStorage {
   static Future<List<void>> importAllJsonSettings(
     Map<String, dynamic> map,
   ) {
+    Map<dynamic, dynamic> boxOf(Box<dynamic> box) {
+      final value = map[box.name];
+      return value is Map ? value : const {};
+    }
+
     return Future.wait([
-      setting.clear().then((_) => setting.putAll(map[setting.name])),
-      video.clear().then((_) => video.putAll(map[video.name])),
+      setting.clear().then((_) => setting.putAll(boxOf(setting))),
+      video.clear().then((_) => video.putAll(boxOf(video))),
     ]);
   }
 

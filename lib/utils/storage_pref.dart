@@ -90,10 +90,8 @@ abstract final class Pref {
         defaultValue: 0,
       )];
 
-  static int get _themeTypeInt => _setting.get(
-    SettingBoxKey.themeMode,
-    defaultValue: ThemeType.system.index,
-  );
+  static int get _themeTypeInt =>
+      readIntPref(SettingBoxKey.themeMode, ThemeType.system.index);
 
   static ThemeType get themeType => ThemeType.values[_themeTypeInt];
 
@@ -153,8 +151,7 @@ abstract final class Pref {
   static bool get feedBackEnable =>
       _setting.get(SettingBoxKey.feedBackEnable, defaultValue: false);
 
-  static int get picQuality =>
-      _setting.get(SettingBoxKey.defaultPicQa, defaultValue: 10);
+  static int get picQuality => readIntPref(SettingBoxKey.defaultPicQa, 10);
 
   static DynamicBadgeMode get dynamicBadgeType =>
       DynamicBadgeMode.values[_setting.get(
@@ -177,13 +174,10 @@ abstract final class Pref {
   static NavigationBarType get defaultHomePage =>
       NavigationBarType.values[defaultHomePageIndex];
 
-  static int get defaultHomePageIndex => _setting.get(
-    SettingBoxKey.defaultHomePage,
-    defaultValue: NavigationBarType.home.index,
-  );
+  static int get defaultHomePageIndex =>
+      readIntPref(SettingBoxKey.defaultHomePage, NavigationBarType.home.index);
 
-  static int get previewQ =>
-      _setting.get(SettingBoxKey.previewQuality, defaultValue: 100);
+  static int get previewQ => readIntPref(SettingBoxKey.previewQuality, 100);
 
   static double get smallCardWidth =>
       _setting.get(SettingBoxKey.smallCardWidth, defaultValue: 240.0);
@@ -225,27 +219,21 @@ abstract final class Pref {
       _setting.get(SettingBoxKey.useRelativeSlide, defaultValue: false);
 
   static int get sliderDuration =>
-      _setting.get(SettingBoxKey.sliderDuration, defaultValue: 90);
+      readIntPref(SettingBoxKey.sliderDuration, 90);
 
-  static int get defaultVideoQa => _setting.get(
-    SettingBoxKey.defaultVideoQa,
-    defaultValue: VideoQuality.super8k.code,
-  );
+  static int get defaultVideoQa =>
+      readIntPref(SettingBoxKey.defaultVideoQa, VideoQuality.super8k.code);
 
-  static int get defaultVideoQaCellular => _setting.get(
+  static int get defaultVideoQaCellular => readIntPref(
     SettingBoxKey.defaultVideoQaCellular,
-    defaultValue: VideoQuality.high1080.code,
+    VideoQuality.high1080.code,
   );
 
-  static int get defaultAudioQa => _setting.get(
-    SettingBoxKey.defaultAudioQa,
-    defaultValue: AudioQuality.hiRes.code,
-  );
+  static int get defaultAudioQa =>
+      readIntPref(SettingBoxKey.defaultAudioQa, AudioQuality.hiRes.code);
 
-  static int get defaultAudioQaCellular => _setting.get(
-    SettingBoxKey.defaultAudioQaCellular,
-    defaultValue: AudioQuality.k192.code,
-  );
+  static int get defaultAudioQaCellular =>
+      readIntPref(SettingBoxKey.defaultAudioQaCellular, AudioQuality.k192.code);
 
   static List<VideoDecodeFormatType> get preferCodecs {
     final codecs = _setting.get(SettingBoxKey.preferCodecs);
@@ -319,10 +307,8 @@ abstract final class Pref {
   static DynamicsTabType get defaultDynamicType =>
       DynamicsTabType.values[defaultDynamicTypeIndex];
 
-  static int get defaultDynamicTypeIndex => _setting.get(
-    SettingBoxKey.defaultDynamicType,
-    defaultValue: DynamicsTabType.all.index,
-  );
+  static int get defaultDynamicTypeIndex =>
+      readIntPref(SettingBoxKey.defaultDynamicType, DynamicsTabType.all.index);
 
   static bool get showDynInteraction =>
       _setting.get(SettingBoxKey.showDynInteraction, defaultValue: true);
@@ -360,8 +346,7 @@ abstract final class Pref {
   static bool get checkDynamic =>
       _setting.get(SettingBoxKey.checkDynamic, defaultValue: true);
 
-  static int get dynamicPeriod =>
-      _setting.get(SettingBoxKey.dynamicPeriod, defaultValue: 5);
+  static int get dynamicPeriod => readIntPref(SettingBoxKey.dynamicPeriod, 5);
 
   static FlexSchemeVariant get schemeVariant =>
       FlexSchemeVariant.values[_setting.get(
@@ -425,8 +410,7 @@ abstract final class Pref {
     return length;
   }
 
-  static int get defaultPicQa =>
-      _setting.get(SettingBoxKey.defaultPicQa, defaultValue: 10);
+  static int get defaultPicQa => readIntPref(SettingBoxKey.defaultPicQa, 10);
 
   static double get danmakuLineHeight =>
       _setting.get(SettingBoxKey.danmakuLineHeight, defaultValue: 1.6);
@@ -438,10 +422,10 @@ abstract final class Pref {
       _setting.get(SettingBoxKey.reverseFromFirst, defaultValue: true);
 
   static int get subtitlePaddingH =>
-      _setting.get(SettingBoxKey.subtitlePaddingH, defaultValue: 24);
+      readIntPref(SettingBoxKey.subtitlePaddingH, 24);
 
   static int get subtitlePaddingB =>
-      _setting.get(SettingBoxKey.subtitlePaddingB, defaultValue: 24);
+      readIntPref(SettingBoxKey.subtitlePaddingB, 24);
 
   static double get subtitleBgOpacity =>
       _setting.get(SettingBoxKey.subtitleBgOpacity, defaultValue: 0.67);
@@ -450,7 +434,7 @@ abstract final class Pref {
       _setting.get(SettingBoxKey.subtitleStrokeWidth, defaultValue: 2.0);
 
   static int get subtitleFontWeight =>
-      _setting.get(SettingBoxKey.subtitleFontWeight, defaultValue: 5);
+      readIntPref(SettingBoxKey.subtitleFontWeight, 5);
 
   static bool get badCertificateCallback =>
       _setting.get(SettingBoxKey.badCertificateCallback, defaultValue: false);
@@ -574,21 +558,15 @@ abstract final class Pref {
   static bool get enableSlideFS =>
       _setting.get(SettingBoxKey.enableSlideFS, defaultValue: true);
 
-  static int get retryCount =>
-      _setting.get(SettingBoxKey.retryCount, defaultValue: 2);
+  static int get retryCount => readIntPref(SettingBoxKey.retryCount, 2);
 
-  static int get retryDelay =>
-      _setting.get(SettingBoxKey.retryDelay, defaultValue: 500);
+  static int get retryDelay => readIntPref(SettingBoxKey.retryDelay, 500);
 
-  static int get liveQuality => _setting.get(
-    SettingBoxKey.liveQuality,
-    defaultValue: LiveQuality.origin.code,
-  );
+  static int get liveQuality =>
+      readIntPref(SettingBoxKey.liveQuality, LiveQuality.origin.code);
 
-  static int get liveQualityCellular => _setting.get(
-    SettingBoxKey.liveQualityCellular,
-    defaultValue: LiveQuality.superHD.code,
-  );
+  static int get liveQualityCellular =>
+      readIntPref(SettingBoxKey.liveQualityCellular, LiveQuality.superHD.code);
 
   static FontWeight get appFontWeight {
     // TODO: remove next 2 version
@@ -615,7 +593,7 @@ abstract final class Pref {
       _setting.get(SettingBoxKey.enableDragSubtitle, defaultValue: false);
 
   static int get fastForBackwardDuration =>
-      _setting.get(SettingBoxKey.fastForBackwardDuration, defaultValue: 10);
+      readIntPref(SettingBoxKey.fastForBackwardDuration, 10);
 
   static bool get recordSearchHistory =>
       _setting.get(SettingBoxKey.recordSearchHistory, defaultValue: true);
@@ -661,13 +639,12 @@ abstract final class Pref {
       _setting.get(SettingBoxKey.disableAudioCDN, defaultValue: false);
 
   static int get minDurationForRcmd =>
-      _setting.get(SettingBoxKey.minDurationForRcmd, defaultValue: 0);
+      readIntPref(SettingBoxKey.minDurationForRcmd, 0);
 
-  static int get minPlayForRcmd =>
-      _setting.get(SettingBoxKey.minPlayForRcmd, defaultValue: 0);
+  static int get minPlayForRcmd => readIntPref(SettingBoxKey.minPlayForRcmd, 0);
 
   static int get minLikeRatioForRecommend =>
-      _setting.get(SettingBoxKey.minLikeRatioForRecommend, defaultValue: 0);
+      readIntPref(SettingBoxKey.minLikeRatioForRecommend, 0);
 
   static bool get exemptFilterForFollowed =>
       _setting.get(SettingBoxKey.exemptFilterForFollowed, defaultValue: true);
@@ -751,8 +728,7 @@ abstract final class Pref {
   static bool get p1080 =>
       _setting.get(SettingBoxKey.p1080, defaultValue: true);
 
-  static int get customColor =>
-      _setting.get(SettingBoxKey.customColor, defaultValue: 0);
+  static int get customColor => readIntPref(SettingBoxKey.customColor, 0);
 
   static bool get dynamicColor =>
       !Platform.isIOS &&
@@ -813,8 +789,7 @@ abstract final class Pref {
     _setting.get(SettingBoxKey.danmakuBlockType, defaultValue: const <int>{}),
   );
 
-  static int get danmakuWeight =>
-      _setting.get(SettingBoxKey.danmakuWeight, defaultValue: 0);
+  static int get danmakuWeight => readIntPref(SettingBoxKey.danmakuWeight, 0);
 
   static double get danmakuShowArea =>
       _setting.get(SettingBoxKey.danmakuShowArea, defaultValue: 0.5);
@@ -838,58 +813,64 @@ abstract final class Pref {
     defaultValue: PlatformUtils.isMobile ? 1.5 : 2.5,
   );
 
-  static int get danmakuFontWeight => _setting.get(
+  static int get danmakuFontWeight => readIntPref(
     SettingBoxKey.danmakuFontWeight,
-    defaultValue: PlatformUtils.isMobile ? 5 : 6,
+    PlatformUtils.isMobile ? 5 : 6,
   );
 
   static bool get enableLongShowControl =>
       _setting.get(SettingBoxKey.enableLongShowControl, defaultValue: false);
 
   static double get bufferSize =>
-      readDoublePref(SettingBoxKey.bufferSize, 4.0);
+      readDoublePref(SettingBoxKey.bufferSize, 4.0).clamp(0.0, 4096.0);
 
   static double get bufferSec =>
-      readDoublePref(SettingBoxKey.bufferSec, 16.0);
+      readDoublePref(SettingBoxKey.bufferSec, 16.0).clamp(0.0, 4096.0);
 
   /// 直播流前向缓冲区大小（MB），0 表示跟随 [bufferSize] 的两倍
   static double get liveBufferSize =>
-      readDoublePref(SettingBoxKey.liveBufferSize, 0.0);
+      readDoublePref(SettingBoxKey.liveBufferSize, 0.0).clamp(0.0, 4096.0);
 
   /// 直播流缓冲时长上限（s），0 表示不限制
   static double get liveBufferSec =>
-      readDoublePref(SettingBoxKey.liveBufferSec, 0.0);
+      readDoublePref(SettingBoxKey.liveBufferSec, 0.0).clamp(0.0, 4096.0);
 
   /// 导入的 settings.json 里数值可能是 int、double 甚至字符串，统一容错读取。
   static int readIntPref(String key, int defVal) {
     final value = _setting.get(key, defaultValue: defVal);
-    if (value is num) return value.toInt();
-    if (value is String) return int.tryParse(value) ?? defVal;
+    if (value is num) return value.isFinite ? value.toInt() : defVal;
+    if (value is String) {
+      final parsed = int.tryParse(value);
+      return parsed ?? defVal;
+    }
     return defVal;
   }
 
   static double readDoublePref(String key, double defVal) {
     final value = _setting.get(key, defaultValue: defVal);
-    if (value is num) return value.toDouble();
-    if (value is String) return double.tryParse(value) ?? defVal;
+    if (value is num) return value.isFinite ? value.toDouble() : defVal;
+    if (value is String) {
+      final parsed = double.tryParse(value);
+      return parsed != null && parsed.isFinite ? parsed : defVal;
+    }
     return defVal;
   }
 
   /// 点播多线程预取线程数，1 表示关闭
   static int get prefetchThreads =>
-      readIntPref(SettingBoxKey.prefetchThreads, 4);
+      readIntPref(SettingBoxKey.prefetchThreads, 4).clamp(1, 16);
 
   /// 单条连接低于该速度（KB/s）就断开重连，0 表示不检测
   static int get prefetchMinSpeed =>
-      readIntPref(SettingBoxKey.prefetchMinSpeed, 200);
+      readIntPref(SettingBoxKey.prefetchMinSpeed, 200).clamp(0, 10000);
 
   /// 断开后重连的冷却时间（s）
   static int get prefetchCooldown =>
-      readIntPref(SettingBoxKey.prefetchCooldown, 5);
+      readIntPref(SettingBoxKey.prefetchCooldown, 5).clamp(0, 30);
 
   /// 单个分片的最小字节数（MB）
   static double get prefetchMinChunk =>
-      readDoublePref(SettingBoxKey.prefetchMinChunk, 1.0);
+      readDoublePref(SettingBoxKey.prefetchMinChunk, 1.0).clamp(0.5, 16.0);
 
   static Map<String, String> initBuffer([double playbackSpeed = 1.0]) {
     final bufSec = Pref.bufferSec * playbackSpeed;
@@ -1120,8 +1101,7 @@ abstract final class Pref {
   static bool get removeSafeArea =>
       _setting.get(SettingBoxKey.removeSafeArea, defaultValue: false);
 
-  static int get angleDegrees =>
-      _setting.get(SettingBoxKey.angleDegrees, defaultValue: 30);
+  static int get angleDegrees => readIntPref(SettingBoxKey.angleDegrees, 30);
 
   static double get playerVolume => // mobile
       _setting.get(SettingBoxKey.playerVolume, defaultValue: 100.0);
@@ -1152,8 +1132,7 @@ abstract final class Pref {
   static bool get filterIntro =>
       _setting.get(SettingBoxKey.filterIntro, defaultValue: false);
 
-  static int get foldDepth =>
-      _setting.get(SettingBoxKey.foldDepth, defaultValue: 0);
+  static int get foldDepth => readIntPref(SettingBoxKey.foldDepth, 0);
 
   static bool get showRefreshFAB =>
       _setting.get(SettingBoxKey.showRefreshFAB, defaultValue: true);
