@@ -810,8 +810,8 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   /// 排队等待上限：前一次 open 挂死时不至于把后续切换永久堵住。
   static const Duration kLoadChainTimeout = Duration(seconds: 20);
 
-  // 初始化资源
-  Future<void> setDataSource(
+  // 初始化资源。返回 false 表示排队期间已被后一次切换取代、本次没有执行。
+  Future<bool> setDataSource(
     DataSource dataSource, {
     bool isLive = false,
     bool autoplay = true,
@@ -868,11 +868,11 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
         allowProxy: allowProxy,
       ),
     );
-    _loadChain = next.catchError((_) {});
+    _loadChain = next.catchError((_) => false);
     return next;
   }
 
-  Future<void> _setDataSource(
+  Future<bool> _setDataSource(
     int gen,
     DataSource dataSource, {
     bool isLive = false,
@@ -897,7 +897,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     bool allowProxy = true,
   }) async {
     // 排队期间已被后来的切换取代，直接跳过。
-    if (gen != _sourceGen) return;
+    if (gen != _sourceGen) return false;
     try {
       _processing = true;
       this.isLive = isLive;
@@ -927,7 +927,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       }
 
       if (_playerCount == 0) {
-        return;
+        return true;
       }
       _proxyDisabled = !allowProxy;
       _volume = volume;
@@ -937,7 +937,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
         for (final token in tokens) {
           await PrefetchProxy.instance.release(token);
         }
-        return;
+        return false;
       }
       _proxyTokens.addAll(tokens);
       _proxied = tokens.isNotEmpty;
@@ -950,10 +950,10 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
         _videoPlayerController?.dispose();
         _videoPlayerController = null;
         _videoController = null;
-        return;
+        return true;
       }
       // 已被后一次切换取代：别再写 position / duration / dataStatus。
-      if (gen != _sourceGen) return;
+      if (gen != _sourceGen) return false;
 
       updateDuration(duration ?? _videoPlayerController!.state.duration);
       position.value = buffered.value = seekTo?.inSeconds ?? 0;
@@ -966,12 +966,14 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
 
       await _initializePlayer();
       onInit?.call();
+      return true;
     } catch (err, stackTrace) {
       dataStatus.value = DataStatus.error;
       if (kDebugMode) {
         debugPrint(stackTrace.toString());
         debugPrint('plPlayer err:  $err');
       }
+      return false;
     } finally {
       _processing = false;
     }

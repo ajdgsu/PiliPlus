@@ -761,7 +761,7 @@ class VideoDetailController extends GetxController
     Duration? seek = defaultST ?? playedTime;
     if (seek == .zero) seek = null;
     seek ??= getFirstSegment();
-    await plPlayerController.setDataSource(
+    final started = await plPlayerController.setDataSource(
       isFileSource
           ? FileSource(
               dir: args['dirPath'],
@@ -797,7 +797,8 @@ class VideoDetailController extends GetxController
       rotate: _rotate,
     );
 
-    if (isClosed) return;
+    // 被后一次切换取代时本次没有真正加载，别再动页面状态。
+    if (!started || isClosed) return;
 
     if (plPlayerController.enableBlock) {
       initSkip();

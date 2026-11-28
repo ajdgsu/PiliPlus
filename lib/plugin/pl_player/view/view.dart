@@ -144,6 +144,9 @@ class _PLVideoPlayerState extends State<PLVideoPlayer>
 
   bool _pauseDueToPauseUponEnteringBackgroundMode = false;
 
+  /// 进入后台的时刻，用于判断回来时是否需要重开媒体。
+  DateTime? _backgroundedAt;
+
   StreamSubscription? _brightnessListener;
   void _onBrightnessChanged(double value) {
     if (mounted && _gestureType != .left) {
@@ -336,20 +339,39 @@ class _PLVideoPlayerState extends State<PLVideoPlayer>
   void didChangeAppLifecycleState(AppLifecycleState state) {
     // Keep playing in the PiP window.
     if (Platform.isIOS && IOSPipHelper.isActive) return;
-    if (!plPlayerController.continuePlayInBackground.value) {
-      if (const <AppLifecycleState>[.paused, .detached].contains(state)) {
+    if (const <AppLifecycleState>[.paused, .detached].contains(state)) {
+      _backgroundedAt = DateTime.now();
+      if (!plPlayerController.continuePlayInBackground.value) {
         final player = plPlayerController.videoPlayerController;
         if (player != null && player.state.playing) {
           _pauseDueToPauseUponEnteringBackgroundMode = true;
           plPlayerController.pause();
         }
-      } else {
-        if (_pauseDueToPauseUponEnteringBackgroundMode) {
-          _pauseDueToPauseUponEnteringBackgroundMode = false;
-          plPlayerController.play();
-        }
       }
+      return;
     }
+    if (state != .resumed) return;
+    final away = _backgroundedAt == null
+        ? Duration.zero
+        : DateTime.now().difference(_backgroundedAt!);
+    _backgroundedAt = null;
+    if (_pauseDueToPauseUponEnteringBackgroundMode) {
+      _pauseDueToPauseUponEnteringBackgroundMode = false;
+      _resumeAfterBackground(away);
+    } else if (plPlayerController.videoPlayerController?.state.playing ==
+        true) {
+      _resumeAfterBackground(away);
+    }
+  }
+
+  /// 后台停留久了，画面/音频输出可能已经失效（表现为画面冻结或音频消失），
+  /// 重开一次媒体比直接续播可靠；短暂切走则照常续播。
+  void _resumeAfterBackground(Duration away) {
+    if (away > const Duration(seconds: 20) &&
+        plPlayerController.refreshPlayer() != null) {
+      return;
+    }
+    plPlayerController.play();
   }
 
   Future<void> setBrightness(double value) async {
