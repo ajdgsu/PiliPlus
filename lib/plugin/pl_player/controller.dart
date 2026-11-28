@@ -866,33 +866,36 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     _reloadScheduled = false;
     // 前一次 open 若挂死，别让后面的切换无限排队；mpv 的 open 本身是 FIFO 的，
     // 超时后并行推进也不会乱序。
-    final next = _loadChain.timeout(kLoadChainTimeout, onTimeout: () {}).then(
-      (_) => _setDataSource(
-        gen,
-        dataSource,
-        isLive: isLive,
-        autoplay: autoplay,
-        seekTo: seekTo,
-        speed: speed,
-        width: width,
-        height: height,
-        duration: duration,
-        isVertical: isVertical,
-        aid: aid,
-        bvid: bvid,
-        cid: cid,
-        epid: epid,
-        seasonId: seasonId,
-        pgcType: pgcType,
-        videoType: videoType,
-        onInit: onInit,
-        volume: volume,
-        autoFullScreenFlag: autoFullScreenFlag,
-        rotate: rotate,
-        allowProxy: allowProxy,
-      ),
-    );
-    _loadChain = next.catchError((_) => false);
+    final next = _loadChain
+        .timeout(kLoadChainTimeout, onTimeout: () {})
+        .then(
+          (_) => _setDataSource(
+            gen,
+            dataSource,
+            isLive: isLive,
+            autoplay: autoplay,
+            seekTo: seekTo,
+            speed: speed,
+            width: width,
+            height: height,
+            duration: duration,
+            isVertical: isVertical,
+            aid: aid,
+            bvid: bvid,
+            cid: cid,
+            epid: epid,
+            seasonId: seasonId,
+            pgcType: pgcType,
+            videoType: videoType,
+            onInit: onInit,
+            volume: volume,
+            autoFullScreenFlag: autoFullScreenFlag,
+            rotate: rotate,
+            allowProxy: allowProxy,
+          ),
+        );
+    // 统一成 Future<void>，否则 timeout 的 onTimeout 会按运行时类型做检查。
+    _loadChain = next.then<void>((_) {}, onError: (_) {});
     return next;
   }
 
@@ -993,6 +996,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       onInit?.call();
       return true;
     } catch (err, stackTrace) {
+      debugPrint('[player] ds error $err');
       // 已被取代的旧任务失败时，别把新任务的状态改成 error。
       if (gen == _sourceGen) dataStatus.value = DataStatus.error;
       if (kDebugMode) {
@@ -1210,18 +1214,21 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     }
     final ctr = _videoPlayerController;
     if (ctr == null || ctr.current.isEmpty) {
-      debugPrint('[player] refresh skipped ctr=$ctr');
       return null;
     }
     // 与 setDataSource 走同一条链，避免重开与切源的两个 open 交错。
     final gen = _sourceGen;
-    final next = _loadChain.timeout(kLoadChainTimeout, onTimeout: () {}).then((_) async {
+    final next = _loadChain
+        .timeout(kLoadChainTimeout, onTimeout: () {})
+        .then((
+      _,
+    ) async {
       if (gen != _sourceGen) return;
       final current = _videoPlayerController;
       if (current == null || current.current.isEmpty) return;
       await _reopen(current, gen);
     });
-    _loadChain = next.catchError((_) {});
+    _loadChain = next.then<void>((_) {}, onError: (_) {});
     return next;
   }
 
@@ -1232,13 +1239,19 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     final ctr = _videoPlayerController;
     if (ctr == null) return null;
     final position = ctr.state.position;
-    return setDataSource(
-      dataSource,
-      seekTo: position,
-      autoplay: true,
-      volume: _volume,
-      allowProxy: !_proxyDisabled,
-    );
+    debugPrint('[player] reloadFromScratch pos=$position');
+    try {
+      return setDataSource(
+        dataSource,
+        seekTo: position,
+        autoplay: true,
+        volume: _volume,
+        allowProxy: !_proxyDisabled,
+      );
+    } catch (e, st) {
+      debugPrint('[player] reloadFromScratch threw $e\n$st');
+      return null;
+    }
   }
 
   Future<void> _reopen(Player ctr, int gen) async {
@@ -1297,14 +1310,8 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       // 提前 EOF 说明播放已经停了，缓冲量不作数；普通错误仍要求确实卡住。
       // 直播的缓冲量没有参考意义，直接重连。
       if (!isLive) {
-        if (buffered.value != 0 && !_endedEarly) {
-          debugPrint('[player] reload skipped buffered=${buffered.value}');
-          return;
-        }
-        if (!isBuffering.value && !_endedEarly) {
-          debugPrint('[player] reload skipped not buffering');
-          return;
-        }
+        if (buffered.value != 0 && !_endedEarly) return;
+        if (!isBuffering.value && !_endedEarly) return;
       }
       SmartDialog.showToast(
         '视频链接打开失败，重试中',
