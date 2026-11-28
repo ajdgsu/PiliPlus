@@ -85,12 +85,12 @@ void main() {
   group('edl', () {
     test('rewrites urls and keeps length suffix', () {
       const source =
-          'edl://!no_chapters;%31%https://a.example/x.m4s,length=10.0;'
-          '%31%https://b.example/y.m4s,length=20.0;';
+          'edl://!no_chapters;%23%https://a.example/x.m4s,length=10.0;'
+          '%23%https://b.example/y.m4s,length=20.0;';
       final out = rewriteEdl(source, (url) => 'http://127.0.0.1:1/t/$url');
       expect(out, startsWith('edl://!no_chapters;'));
       expect(out, contains(',length=10.0;'));
-      expect(out, contains(',length=20.0;'));
+      expect(out, contains(',length=20.0'));
       expect(out, contains('http://127.0.0.1:1/t/https://a.example/x.m4s'));
       final entries = parseEdl(out);
       expect(entries[1].url, 'http://127.0.0.1:1/t/https://a.example/x.m4s');
@@ -98,8 +98,18 @@ void main() {
     });
 
     test('round trips a plain url', () {
-      const source = 'edl://%23%https://a.example/x.m4s;';
+      const source = 'edl://%23%https://a.example/x.m4s';
       expect(buildEdl(parseEdl(source)), source);
+    });
+
+    test('urls containing delimiters survive a rewrite', () {
+      const url = 'https://a.example/x.m4s?part=a,b;c';
+      const source = 'edl://%34%https://a.example/x.m4s?part=a,b;c,length=10.0;';
+      final out = rewriteEdl(source, (u) => 'http://127.0.0.1:1/t/$u');
+      final entries = parseEdl(out);
+      expect(entries, hasLength(1));
+      expect(entries.single.url, 'http://127.0.0.1:1/t/$url');
+      expect(entries.single.suffix, ',length=10.0');
     });
   });
 
@@ -232,6 +242,62 @@ void main() {
       final start = scheduler.claim(0)!;
       expect(scheduler.tileEnd(scheduler.runEndOf(0)!), 2 * _mb + 1000);
       expect(start, 0);
+    });
+
+    test('tail merge skips tiles another worker already owns', () {
+      final clock = _Clock();
+      final scheduler = _scheduler(
+        total: 4 * _mb + 1000,
+        clock: clock,
+        minChunk: 2 * _mb,
+        threads: 2,
+      )..addReader(1, 4 * _mb); // 读取位置先在文件尾部
+      // 先让一个 worker 从文件尾部认领最后一片。
+      expect(scheduler.claim(0), 4);
+      expect(scheduler.runEndOf(0), 4);
+      // 读取位置回到开头，后续认领从 0 开始。
+      scheduler.updateReader(1, 0);
+      expect(scheduler.claim(1), 0);
+      expect(scheduler.claim(2), 2);
+      // 片 2 的尾部合并不能吞掉已被 worker 0 认领的片 4。
+      expect(scheduler.runEndOf(2), 3);
+    });
+
+    test('a block spanning two tiles sees the second tile failure', () async {
+      final clock = _Clock();
+      // tileBytes 不是 64 KiB 的整数倍，block 12 会跨 tile 0 和 tile 1。
+      final scheduler = _scheduler(
+        total: 10 * _mb,
+        clock: clock,
+        tileBytes: 0xC8000,
+        minChunk: 0xC8000,
+        cooldown: 0,
+        threads: 1,
+      );
+      expect(scheduler.claim(0), 0); // 占住 tile 0
+      for (var i = 0; i < kPrefetchMaxZeroStreak; i++) {
+        expect(scheduler.claim(1), 1);
+        scheduler.finishRun(1, newBytes: 0);
+      }
+      expect(scheduler.isTileFailed(1), isTrue);
+      await expectLater(
+        scheduler.waitRange(12 * kPrefetchBlockBytes, 13 * kPrefetchBlockBytes)!,
+        throwsA(isA<PrefetchFailed>()),
+      );
+    });
+
+    test('reviveFailed makes a failed tile claimable again', () {
+      final clock = _Clock();
+      final scheduler = _scheduler(total: 10 * _mb, clock: clock, cooldown: 0);
+      for (var i = 0; i <= kPrefetchMaxZeroStreak; i++) {
+        scheduler
+          ..claim(0)
+          ..finishRun(0, newBytes: 0);
+      }
+      expect(scheduler.isTileFailed(0), isTrue);
+      scheduler.reviveFailed();
+      expect(scheduler.isTileFailed(0), isFalse);
+      expect(scheduler.claim(0), 0);
     });
 
     test('claims stay inside the window', () {

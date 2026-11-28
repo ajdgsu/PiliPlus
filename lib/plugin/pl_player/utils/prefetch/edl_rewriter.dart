@@ -16,20 +16,46 @@ class EdlEntry {
 
 const _edlPrefix = 'edl://';
 
-final _entryPattern = RegExp(r'^%(\d+)%(https?://[^,;]+)(.*)$');
-
 bool isEdl(String source) => source.startsWith(_edlPrefix);
 
+/// 按 `%<len>%` 前缀取 URL，而不是按 `,` / `;` 切。
+///
+/// mpv 的 EDL 用长度前缀界定 URL，所以 URL 里带 `,` 或 `;` 本身是合法的；
+/// 按分隔符切会把这类 URL 截断，重写后再按截断长度写回，mpv 就解析不出来了。
 List<EdlEntry> parseEdl(String source) {
   final body = source.substring(_edlPrefix.length);
   final entries = <EdlEntry>[];
-  for (final part in body.split(';')) {
-    final match = _entryPattern.firstMatch(part);
-    if (match == null) {
-      entries.add(EdlEntry(part, null));
-    } else {
-      entries.add(EdlEntry(match.group(2)!, match.group(3)!));
+  var i = 0;
+  while (i < body.length) {
+    if (body[i] == ';') {
+      i++;
+      continue;
     }
+    if (body[i] == '%') {
+      final close = body.indexOf('%', i + 1);
+      final length = close > i + 1
+          ? int.tryParse(body.substring(i + 1, close))
+          : null;
+      if (length != null && close + 1 + length <= body.length) {
+        final start = close + 1;
+        final stop = start + length;
+        final end = body.indexOf(';', stop);
+        entries.add(
+          EdlEntry(
+            body.substring(start, stop),
+            end < 0 ? body.substring(stop) : body.substring(stop, end),
+          ),
+        );
+        i = end < 0 ? body.length : end + 1;
+        continue;
+      }
+    }
+    // 非 URL 段（`!no_chapters` 之类）：读到下一个 `;`。
+    final end = body.indexOf(';', i);
+    entries.add(
+      EdlEntry(end < 0 ? body.substring(i) : body.substring(i, end), null),
+    );
+    i = end < 0 ? body.length : end + 1;
   }
   return entries;
 }

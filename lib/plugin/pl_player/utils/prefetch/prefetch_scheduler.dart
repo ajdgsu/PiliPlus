@@ -169,9 +169,12 @@ class PrefetchScheduler {
         tileStart(end + 1) - tileStart(tile) < tileBytes * 4) {
       end++;
     }
-    // 尾部不足一片时并进这一段，避免末尾再开一条连接。
+    // 尾部不足一片时并进这一段，避免末尾再开一条连接。只并入仍空闲的片，
+    // 否则会把别的 worker 已认领/已写完的片重新置为 claimed。
     if (totalSize - tileEnd(end) < minChunkBytes) {
-      end = tileCount - 1;
+      while (end + 1 < tileCount && _state[end + 1] == _pending) {
+        end++;
+      }
     }
     if (tileEnd(end) - tileStart(tile) < minChunkBytes && tileEnd(end) < totalSize) {
       return null;
@@ -299,9 +302,15 @@ class PrefetchScheduler {
         block <= (end - 1) ~/ kPrefetchBlockBytes;
         block++) {
       if (_blockWritten[block] >= blockLength(block)) continue;
-      final tile = block * kPrefetchBlockBytes ~/ tileBytes;
-      if (_state[tile] == _failed) {
-        return Future.error(const PrefetchFailed());
+      // 一个 block 可能跨两个片（tileBytes 不是 block 的整数倍），
+      // 必须检查它覆盖到的所有片，否则后一个片已失败时这里会永久等待。
+      final firstTile = block * kPrefetchBlockBytes ~/ tileBytes;
+      final lastTile =
+          (block * kPrefetchBlockBytes + blockLength(block) - 1) ~/ tileBytes;
+      for (var tile = firstTile; tile <= lastTile; tile++) {
+        if (_state[tile] == _failed) {
+          return Future.error(const PrefetchFailed());
+        }
       }
       futures.add((_blockWaiters[block] ??= Completer<void>()).future);
     }
@@ -319,6 +328,18 @@ class PrefetchScheduler {
       }
       _blockWaiters[block] = null;
     }
+  }
+
+  /// 把已放弃的片重新排队，让 worker 再试一次。
+  ///
+  /// 放弃的片不会再被认领，若不复活，一次持续 8 轮的网络抖动就会让该区域
+  /// 在会话余下的生命周期里永久读不出来。
+  void reviveFailed() {
+    if (_closed) return;
+    for (var i = 0; i < tileCount; i++) {
+      if (_state[i] == _failed) _state[i] = _pending;
+    }
+    _zeroStreak.clear();
   }
 
   void close() {

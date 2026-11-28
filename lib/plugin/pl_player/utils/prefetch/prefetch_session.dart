@@ -179,7 +179,15 @@ class PrefetchSession {
       return;
     }
     if (_passthrough) {
-      response.headers.set(HttpHeaders.contentTypeHeader, _defaultContentType);
+      response.headers.set(
+        HttpHeaders.contentTypeHeader,
+        _contentType ?? _defaultContentType,
+      );
+      // 探测已经拿到总长时（如临时文件打不开而退化透传）仍要如实报长度。
+      if (_size > 0) {
+        response.headers.set(HttpHeaders.acceptRangesHeader, 'bytes');
+        response.contentLength = _size;
+      }
       await response.close();
       return;
     }
@@ -217,6 +225,9 @@ class PrefetchSession {
     if (response.statusCode == HttpStatus.partialContent) {
       final total = parseContentRangeTotal(response.contentRange);
       if (total != null && total > 0) {
+        // 先记下总长与类型：即使随后退化为透传，HEAD 也能如实报出元数据。
+        _size = total;
+        _contentType = response.contentType;
         final free = await freeBytes?.call();
         if (_closed) {
           token.cancel();
@@ -231,8 +242,6 @@ class PrefetchSession {
           _started = true;
           return;
         }
-        _size = total;
-        _contentType = response.contentType;
         final tile = config.tileFor(total);
         final aligned = offset - offset % tile;
         if (aligned != offset) {
@@ -428,7 +437,8 @@ class PrefetchSession {
         }
         final runEnd = scheduler.runEndOf(id)!;
         final from = scheduler.tileStart(scheduler.runStartOf(id)!);
-        final to = scheduler.tileEnd(runEnd);
+        // tileEnd 是排他末位，HTTP Range 要的是闭区间末位。
+        final to = scheduler.tileEnd(runEnd) - 1;
         token = _newToken();
         _workerTokens[id] = token;
         debugPrint('[prefetch] worker#$id GET bytes=$from-$to');
@@ -646,9 +656,24 @@ class PrefetchSession {
         response.add(data);
         await response.flush();
         position = blockEnd;
+        // 让 frontier 跟着读取位置走，预取窗口才能跟着播放推进。
+        scheduler.updateReader(readerId, position);
       }
       await response.close();
-    } catch (_) {
+    } on PrefetchFailed {
+      // 放弃的片重新排队，让 worker 再试，避免会话余下生命周期永久读不出。
+      scheduler.reviveFailed();
+      try {
+        await response.close();
+      } catch (_) {}
+    } catch (error) {
+      // 临时文件被清掉时读会抛 FileSystemException：整条会话作废，让下一个
+      // 请求重建，否则会一直读同一个已删除的文件。
+      if (error is FileSystemException && !_storeDead) {
+        _storeDead = true;
+        debugPrint('[prefetch] store read failed: $error');
+        _notifyDead();
+      }
       try {
         await response.close();
       } catch (_) {}

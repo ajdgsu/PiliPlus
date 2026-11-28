@@ -878,6 +878,8 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       _proxied = tokens.isNotEmpty;
       // 配置Player 音轨、字幕等等
       await _createVideoController(playSource, seekTo, volume, rotate);
+      // 已被后一次切换取代：别再写 position / duration / dataStatus。
+      if (gen != _sourceGen) return;
 
       if (_playerCount == 0) {
         _removeListeners();
@@ -1127,12 +1129,17 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   Future<void> _fallbackToDirect() async {
     final ctr = _videoPlayerController;
     if (ctr == null) return;
+    final gen = _sourceGen;
+    final source = dataSource;
     final position = ctr.state.position;
     debugPrint('[prefetch] fallback to direct source');
+    // _releaseProxy 会同步清空 token 列表，随后才 await 关闭会话。
     await _releaseProxy();
+    // 期间已切到新源：代理状态与位置由新源自己的 setDataSource 决定。
+    if (gen != _sourceGen) return;
     _proxied = false;
     await setDataSource(
-      dataSource,
+      source,
       seekTo: position,
       autoplay: true,
       volume: _volume,

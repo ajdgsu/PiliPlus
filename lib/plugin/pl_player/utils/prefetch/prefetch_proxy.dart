@@ -73,12 +73,27 @@ class PrefetchProxy {
     try {
       final temp = await getTemporaryDirectory();
       final directory = p.join(temp.path, 'pl_prefetch');
-      await Directory(directory).create(recursive: true);
+      final dir = Directory(directory);
+      await dir.create(recursive: true);
+      // 进程被杀时来不及删临时文件，这里在本次进程首次使用时清一遍。
+      await _cleanStale(dir);
       _directory = directory;
       return directory;
     } catch (error) {
       debugPrint('[prefetch] temp dir failed: $error');
       return null;
+    }
+  }
+
+  Future<void> _cleanStale(Directory directory) async {
+    try {
+      await for (final entity in directory.list()) {
+        if (entity is File && entity.path.endsWith('.bin')) {
+          await entity.delete();
+        }
+      }
+    } catch (error) {
+      debugPrint('[prefetch] stale cleanup failed: $error');
     }
   }
 
@@ -208,7 +223,9 @@ class PrefetchProxy {
         kind: entry.kind,
         config: PrefetchConfig.fromPrefs(),
         fetch: _fetch,
-        store: FileTileStore(p.join(directory, '$token.bin')),
+        // 文件名带随机后缀：旧会话的 close 是异步的，若与新会话共用路径，
+        // 旧会话随后的 delete 会删掉新会话正在写的文件。
+        store: FileTileStore(p.join(directory, '$token-${_newToken()}.bin')),
         onIdle: _onIdle,
         nowMs: _nowMs,
         freeBytes: () => _freeBytes(directory),

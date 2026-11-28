@@ -31,6 +31,8 @@ class _Upstream {
   /// 第 N 个请求故意从错误的起点回包，模拟对齐重发拿到错位数据。
   int wrongStartOnRequest = 0;
   int wrongStartValue = 0;
+  /// 末位越过 EOF 时回 416，而不是像宽松 CDN 那样夹到 size-1。
+  bool strictRange = false;
 
   static Future<_Upstream> start({bool empty = false}) async {
     final body = empty ? Uint8List(0) : _body();
@@ -94,7 +96,7 @@ class _Upstream {
     if (wrongStartOnRequest > 0 && requests == wrongStartOnRequest) {
       start = wrongStartValue;
     }
-    if (start >= body.length) {
+    if (start >= body.length || (strictRange && end >= body.length)) {
       response.statusCode = HttpStatus.requestedRangeNotSatisfiable;
       response.headers.set(
         HttpHeaders.contentRangeHeader,
@@ -167,6 +169,25 @@ class _DeadStore implements TileStore {
   Future<void> close({required bool delete}) async {}
 }
 
+class _ReadFailStore implements TileStore {
+  int reads = 0;
+
+  @override
+  Future<void> open(int size) async {}
+
+  @override
+  Future<void> write(int offset, List<int> bytes) async {}
+
+  @override
+  Future<Uint8List> read(int offset, int length) async {
+    if (++reads > 1) throw const FileSystemException('deleted');
+    return Uint8List(length);
+  }
+
+  @override
+  Future<void> close({required bool delete}) async {}
+}
+
 class _OpenFailStore implements TileStore {
   @override
   Future<void> open(int size) async =>
@@ -206,9 +227,13 @@ class _Harness {
     bool empty = false,
     bool throwFetch = false,
     bool openFailStore = false,
+    bool readFailStore = false,
+    bool strictRange = false,
   }) async {
     final upstream = await _Upstream.start(empty: empty);
-    upstream.supportsRange = supportsRange;
+    upstream
+      ..supportsRange = supportsRange
+      ..strictRange = strictRange;
     final dead = _Flag();
     final session = PrefetchSession(
       url: upstream.url,
@@ -223,6 +248,8 @@ class _Harness {
       fetch: throwFetch ? _throwingFetch : _fetch,
       store: openFailStore
           ? _OpenFailStore()
+          : readFailStore
+          ? _ReadFailStore()
           : deadStore
           ? _DeadStore()
           : MemoryTileStore(),
@@ -362,6 +389,22 @@ void main() {
     client.close();
   });
 
+  test('a degraded passthrough HEAD still reports the length', () async {
+    final harness = await _Harness.start(openFailStore: true);
+    addTearDown(harness.close);
+    final client = HttpClient();
+    final request = await client.headUrl(Uri.parse(harness.url));
+    final response = await request.close();
+    expect(response.statusCode, HttpStatus.ok);
+    expect(response.contentLength, _size);
+    expect(response.headers.value(HttpHeaders.acceptRangesHeader), 'bytes');
+    expect(
+      response.headers.value(HttpHeaders.contentTypeHeader),
+      'video/mp4',
+    );
+    client.close();
+  });
+
   test('a store that cannot open degrades to passthrough', () async {
     final harness = await _Harness.start(openFailStore: true);
     addTearDown(harness.close);
@@ -415,6 +458,20 @@ void main() {
     harness.upstream.tooManyRequests = 3;
     final data = await _get(harness.url, range: 'bytes=0-');
     expect(data, _body());
+  });
+
+  test('the last worker range ends on the last byte', () async {
+    final harness = await _Harness.start(strictRange: true);
+    addTearDown(harness.close);
+    final data = await _get(harness.url, range: 'bytes=0-');
+    expect(data, _body());
+  });
+
+  test('a read failure marks the session dead', () async {
+    final harness = await _Harness.start(readFailStore: true);
+    addTearDown(harness.close);
+    await _get(harness.url, range: 'bytes=0-').catchError((_) => Uint8List(0));
+    expect(harness.dead.value, isTrue);
   });
 
   test('a dead store reports the session dead', () async {
