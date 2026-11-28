@@ -1170,17 +1170,24 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       if (gen != _sourceGen) return;
       final current = _videoPlayerController;
       if (current == null || current.current.isEmpty) return;
-      await _reopen(current);
+      await _reopen(current, gen);
     });
     _loadChain = next.catchError((_) {});
     return next;
   }
 
-  Future<void> _reopen(Player ctr) async {
+  Future<void> _reopen(Player ctr, int gen) async {
     var media = ctr.current.last;
     if (_proxied) {
       // 会话可能已因空闲销毁，换成新 token 再打开。
       final uri = await PrefetchProxy.instance.revive(media.uri);
+      if (gen != _sourceGen) {
+        // revive 期间已被切源取代：别打开旧媒体，也别留下没人持有的 token。
+        if (uri != media.uri) {
+          await PrefetchProxy.instance.release(_tokenOf(uri));
+        }
+        return;
+      }
       if (uri != media.uri) {
         final oldToken = _tokenOf(media.uri);
         _proxyTokens
