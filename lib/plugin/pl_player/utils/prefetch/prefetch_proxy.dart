@@ -49,14 +49,20 @@ class PrefetchProxy {
       final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
       server
         ..autoCompress = false
-        ..listen(_handle, onError: (Object error) {
-          debugPrint('[prefetch] server error: $error');
-        });
+        ..listen(
+          _handle,
+          onError: (Object error) {
+            debugPrint('[prefetch] server error: $error');
+          },
+        );
       _server = server;
       debugPrint('[prefetch] listening on ${server.port}');
       return server;
     } catch (error) {
       debugPrint('[prefetch] bind failed: $error');
+      // Do not permanently cache a failed bind. A later player creation may
+      // succeed after the transient socket/resource failure is gone.
+      _binding = null;
       return null;
     }
   }
@@ -84,6 +90,9 @@ class PrefetchProxy {
   }) async {
     final server = await _ensureServer();
     if (server == null) return null;
+    // 目录在首次请求时才用；这里先探一次，让注册阶段就能失败并退回直连，
+    // 而不是让 mpv 拿到一个必然 404 的地址。
+    if (await _ensureDirectory() == null) return null;
     final token = _newToken();
     _entries[token] = _Entry(url, headers, kind);
     _trimEntries();
@@ -140,10 +149,19 @@ class PrefetchProxy {
 
   void _trimEntries() {
     while (_entries.length > _maxEntries) {
-      final oldest = _entries.keys.first;
+      // A registered token can still be referenced by mpv. Evicting its live
+      // session here turns an otherwise valid in-flight request into 404/410.
+      // Prefer dormant entries; if every entry is live, retain them until a
+      // session becomes idle instead of killing active playback.
+      String? oldest;
+      for (final token in _entries.keys) {
+        if (!_sessions.containsKey(token) && !_creating.containsKey(token)) {
+          oldest = token;
+          break;
+        }
+      }
+      if (oldest == null) return;
       _entries.remove(oldest);
-      final session = _sessions.remove(oldest);
-      unawaited(session?.close());
     }
   }
 
@@ -194,12 +212,25 @@ class PrefetchProxy {
         onIdle: _onIdle,
         nowMs: _nowMs,
         freeBytes: () => _freeBytes(directory),
+        onDead: _onDead,
       );
       _sessions[token] = session;
       return session;
     } finally {
       _creating.remove(token);
     }
+  }
+
+  /// 存储不可用：丢掉会话，让下一个请求重建（保留 token 注册项）。
+  void _onDead(PrefetchSession session) {
+    final token = _sessions.entries
+        .where((entry) => identical(entry.value, session))
+        .map((entry) => entry.key)
+        .firstOrNull;
+    if (token == null) return;
+    _sessions.remove(token);
+    debugPrint('[prefetch] store dead, drop $token');
+    unawaited(session.close());
   }
 
   void _onIdle(PrefetchSession session) {
@@ -243,6 +274,8 @@ class PrefetchProxy {
       stream: body.stream,
       contentRange: response.headers.value(HttpHeaders.contentRangeHeader),
       contentType: response.headers.value(HttpHeaders.contentTypeHeader),
+      contentLength: body.contentLength >= 0 ? body.contentLength : null,
+      retryAfter: response.headers.value(HttpHeaders.retryAfterHeader),
     );
   }
 

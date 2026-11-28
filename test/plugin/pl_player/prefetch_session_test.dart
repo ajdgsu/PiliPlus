@@ -24,10 +24,16 @@ class _Upstream {
   final Uint8List body;
   bool supportsRange = true;
   bool ignoreRangeAfterFirst = false;
+  bool failFirst = false;
+  int badLength = 0;
+  int tooManyRequests = 0;
   int requests = 0;
+  /// 第 N 个请求故意从错误的起点回包，模拟对齐重发拿到错位数据。
+  int wrongStartOnRequest = 0;
+  int wrongStartValue = 0;
 
-  static Future<_Upstream> start() async {
-    final body = _body();
+  static Future<_Upstream> start({bool empty = false}) async {
+    final body = empty ? Uint8List(0) : _body();
     final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     final upstream = _Upstream(server, body);
     server.listen(upstream._handle);
@@ -40,6 +46,35 @@ class _Upstream {
     requests++;
     final range = request.headers.value(HttpHeaders.rangeHeader);
     final response = request.response;
+    if (failFirst && requests == 1) {
+      response.statusCode = HttpStatus.internalServerError;
+      await response.close();
+      return;
+    }
+    if (tooManyRequests > 0 && requests > 1) {
+      tooManyRequests--;
+      response.statusCode = HttpStatus.tooManyRequests;
+      response.headers.set(HttpHeaders.retryAfterHeader, '1');
+      await response.close();
+      return;
+    }
+    if (badLength > 0 && requests > 1) {
+      badLength--;
+      final short = Uint8List.sublistView(body, 0, 1000);
+      response
+        ..statusCode = HttpStatus.ok
+        ..headers.set(HttpHeaders.contentTypeHeader, 'video/mp4')
+        ..contentLength = short.length
+        ..add(short);
+      await response.close();
+      return;
+    }
+    if (body.isEmpty) {
+      response.statusCode = HttpStatus.requestedRangeNotSatisfiable;
+      response.headers.set(HttpHeaders.contentRangeHeader, 'bytes */0');
+      await response.close();
+      return;
+    }
     if (!supportsRange ||
         range == null ||
         (ignoreRangeAfterFirst && requests > 1)) {
@@ -52,10 +87,13 @@ class _Upstream {
       return;
     }
     final spec = range.substring('bytes='.length).split('-');
-    final start = int.parse(spec[0]);
+    var start = int.parse(spec[0]);
     final end = spec.length > 1 && spec[1].isNotEmpty
         ? int.parse(spec[1])
         : body.length - 1;
+    if (wrongStartOnRequest > 0 && requests == wrongStartOnRequest) {
+      start = wrongStartValue;
+    }
     if (start >= body.length) {
       response.statusCode = HttpStatus.requestedRangeNotSatisfiable;
       response.headers.set(
@@ -104,18 +142,72 @@ Future<UpstreamResponse> _fetch({
   );
 }
 
+class _Flag {
+  bool value = false;
+}
+
+class _DeadStore implements TileStore {
+  int writes = 0;
+
+  @override
+  Future<void> open(int size) async {}
+
+  @override
+  Future<void> write(int offset, List<int> bytes) async {
+    if (++writes > 2) throw const FileSystemException('gone');
+  }
+
+  @override
+  Future<Uint8List> read(int offset, int length) async =>
+      Uint8List(length);
+
+  @override
+  Future<void> close({required bool delete}) async {}
+}
+
+class _OpenFailStore implements TileStore {
+  @override
+  Future<void> open(int size) async =>
+      throw const FileSystemException('no directory');
+
+  @override
+  Future<void> write(int offset, List<int> bytes) async {}
+
+  @override
+  Future<Uint8List> read(int offset, int length) async => Uint8List(length);
+
+  @override
+  Future<void> close({required bool delete}) async {}
+}
+
+Future<UpstreamResponse> _throwingFetch({
+  required String url,
+  required Map<String, String> headers,
+  required int start,
+  required int? end,
+  required CancelToken cancelToken,
+}) async => throw const SocketException('boom');
+
 class _Harness {
-  _Harness(this.session, this.server, this.upstream);
+  _Harness(this.session, this.server, this.upstream, this.dead);
 
   final PrefetchSession session;
   final HttpServer server;
   final _Upstream upstream;
+  final _Flag dead;
 
   String get url => 'http://127.0.0.1:${server.port}/t/media.m4s';
 
-  static Future<_Harness> start({bool supportsRange = true}) async {
-    final upstream = await _Upstream.start();
+  static Future<_Harness> start({
+    bool supportsRange = true,
+    bool deadStore = false,
+    bool empty = false,
+    bool throwFetch = false,
+    bool openFailStore = false,
+  }) async {
+    final upstream = await _Upstream.start(empty: empty);
     upstream.supportsRange = supportsRange;
+    final dead = _Flag();
     final session = PrefetchSession(
       url: upstream.url,
       headers: const {},
@@ -126,14 +218,19 @@ class _Harness {
         cooldownSeconds: 0,
         minChunkMb: 0.0625,
       ),
-      fetch: _fetch,
-      store: MemoryTileStore(),
+      fetch: throwFetch ? _throwingFetch : _fetch,
+      store: openFailStore
+          ? _OpenFailStore()
+          : deadStore
+          ? _DeadStore()
+          : MemoryTileStore(),
       onIdle: (_) {},
       nowMs: () => DateTime.now().millisecondsSinceEpoch,
+      onDead: (session) => dead.value = true,
     );
     final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     server.listen(session.handle);
-    return _Harness(session, server, upstream);
+    return _Harness(session, server, upstream, dead);
   }
 
   Future<void> close() async {
@@ -195,6 +292,81 @@ void main() {
     client.close();
   });
 
+  test('a zero-byte upstream answers 200 without Range and 416 with it', () async {
+    final harness = await _Harness.start(empty: true);
+    addTearDown(harness.close);
+    final plainClient = HttpClient();
+    final plainRequest = await plainClient.getUrl(Uri.parse(harness.url));
+    final plain = await plainRequest.close();
+    expect(plain.statusCode, HttpStatus.ok);
+    expect(plain.contentLength, 0);
+    await plain.drain<void>();
+    plainClient.close();
+    for (var i = 0; i < 2; i++) {
+      final client = HttpClient();
+      final request = await client.getUrl(Uri.parse(harness.url));
+      request.headers.set(HttpHeaders.rangeHeader, 'bytes=0-');
+      final response = await request.close();
+      expect(response.statusCode, HttpStatus.requestedRangeNotSatisfiable);
+      expect(
+        response.headers.value(HttpHeaders.contentRangeHeader),
+        'bytes */0',
+      );
+      await response.drain<void>();
+      client.close();
+    }
+  });
+
+  test('a request after an out-of-range first request still serves data', () async {
+    final harness = await _Harness.start();
+    addTearDown(harness.close);
+    final client = HttpClient();
+    final request = await client.getUrl(Uri.parse(harness.url));
+    request.headers.set(HttpHeaders.rangeHeader, 'bytes=${_size + 10}-');
+    final response = await request.close();
+    expect(response.statusCode, HttpStatus.requestedRangeNotSatisfiable);
+    await response.drain<void>();
+    client.close();
+
+    final data = await _get(harness.url, range: 'bytes=0-');
+    expect(data, _body());
+  });
+
+  test('a misaligned refetch is rejected instead of corrupting data', () async {
+    final harness = await _Harness.start();
+    addTearDown(harness.close);
+    harness.upstream
+      ..wrongStartOnRequest = 2
+      ..wrongStartValue = 1000;
+    final client = HttpClient();
+    final request = await client.getUrl(Uri.parse(harness.url));
+    request.headers.set(HttpHeaders.rangeHeader, 'bytes=1000-1999');
+    final response = await request.close();
+    expect(response.statusCode, HttpStatus.badGateway);
+    await response.drain<void>();
+    client.close();
+
+    final data = await _get(harness.url, range: 'bytes=0-');
+    expect(data, _body());
+  });
+
+  test('HEAD reports 502 when the upstream probe throws', () async {
+    final harness = await _Harness.start(throwFetch: true);
+    addTearDown(harness.close);
+    final client = HttpClient();
+    final request = await client.headUrl(Uri.parse(harness.url));
+    final response = await request.close();
+    expect(response.statusCode, HttpStatus.badGateway);
+    client.close();
+  });
+
+  test('a store that cannot open degrades to passthrough', () async {
+    final harness = await _Harness.start(openFailStore: true);
+    addTearDown(harness.close);
+    final data = await _get(harness.url, range: 'bytes=0-');
+    expect(data, _body());
+  });
+
   test('falls back to passthrough when ranges are unsupported', () async {
     final harness = await _Harness.start(supportsRange: false);
     addTearDown(harness.close);
@@ -209,6 +381,45 @@ void main() {
     harness.upstream.ignoreRangeAfterFirst = true;
     final data = await _get(harness.url, range: 'bytes=0-');
     expect(data, _body());
+  });
+
+  test('a failed start is retried on the next request', () async {
+    final harness = await _Harness.start();
+    addTearDown(harness.close);
+    harness.upstream.failFirst = true;
+    final client = HttpClient();
+    final request = await client.getUrl(Uri.parse(harness.url));
+    request.headers.set(HttpHeaders.rangeHeader, 'bytes=0-');
+    final response = await request.close();
+    expect(response.statusCode, HttpStatus.internalServerError);
+    await response.drain<void>();
+    client.close();
+
+    final data = await _get(harness.url, range: 'bytes=0-');
+    expect(data, _body());
+  });
+
+  test('a 200 with the wrong length is rejected', () async {
+    final harness = await _Harness.start();
+    addTearDown(harness.close);
+    harness.upstream.badLength = 2;
+    final data = await _get(harness.url, range: 'bytes=0-');
+    expect(data, _body());
+  });
+
+  test('429 waits for Retry-After and still finishes', () async {
+    final harness = await _Harness.start();
+    addTearDown(harness.close);
+    harness.upstream.tooManyRequests = 3;
+    final data = await _get(harness.url, range: 'bytes=0-');
+    expect(data, _body());
+  });
+
+  test('a dead store reports the session dead', () async {
+    final harness = await _Harness.start(deadStore: true);
+    addTearDown(harness.close);
+    await _get(harness.url, range: 'bytes=0-').catchError((_) => Uint8List(0));
+    expect(harness.dead.value, isTrue);
   });
 
   test('a second request after an aborted one still works', () async {

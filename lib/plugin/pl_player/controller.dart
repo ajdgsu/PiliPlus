@@ -696,6 +696,18 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   bool _proxied = false;
   final List<String> _proxyTokens = [];
 
+  /// 数据源切换序号，用于丢弃被后一次调用取代的旧调用。
+  int _sourceGen = 0;
+
+  /// 代理连续打开失败次数；超限后退回直连。
+  int _proxyFailures = 0;
+
+  /// 本次数据源是否允许走代理（退回直连时置位）。
+  bool _proxyDisabled = false;
+
+  /// 最近一次 setDataSource 传入的响度参数，退回直连时沿用。
+  Volume? _volume;
+
   String get _systemProxy {
     if (!Pref.enableSystemProxy) return '';
     final host = Pref.systemProxyHost;
@@ -708,25 +720,38 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   bool get isFileSource => dataSource is FileSource;
 
   /// 把网络源换成本地预取代理地址；不满足条件时原样返回。
-  Future<DataSource> _proxySource(DataSource source) async {
+  ///
+  /// 返回的 token 列表为空表示没有走代理。token 先记在本地，由调用方在确认
+  /// 自己仍是最新一次切换后再提交，避免并发切换互相释放对方的会话。
+  Future<(DataSource, List<String>)> _proxySource(DataSource source) async {
     await _releaseProxy();
-    _proxied = false;
-    if (isLive || source is! NetworkSource || Pref.prefetchThreads <= 1) {
-      return source;
+    if (_proxyDisabled ||
+        isLive ||
+        source is! NetworkSource ||
+        Pref.prefetchThreads <= 1) {
+      return (source, const <String>[]);
     }
     final headers = <String, String>{
       'user-agent': BrowserUa.pc,
       'referer': HttpString.baseUrl,
     };
-    Future<String?> rewrite(String url) async {
+    final tokens = <String>[];
+    Future<String?> rewrite(String url, MediaKind kind) async {
       final proxied = await PrefetchProxy.instance.register(
         url: url,
         headers: headers,
-        kind: MediaKind.video,
+        kind: kind,
       );
       if (proxied == null) return null;
-      _proxyTokens.add(_tokenOf(proxied));
+      tokens.add(_tokenOf(proxied));
       return proxied;
+    }
+
+    Future<(DataSource, List<String>)> fail() async {
+      for (final token in tokens) {
+        await PrefetchProxy.instance.release(token);
+      }
+      return (source, const <String>[]);
     }
 
     final video = source.videoSource;
@@ -740,7 +765,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
           rewritten.add(entry);
           continue;
         }
-        final proxied = await rewrite(entry.url);
+        final proxied = await rewrite(entry.url, MediaKind.video);
         if (proxied == null) {
           ok = false;
           break;
@@ -749,20 +774,22 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       }
       videoSource = ok ? buildEdl(rewritten) : null;
     } else {
-      videoSource = await rewrite(video);
+      videoSource = await rewrite(video, MediaKind.video);
     }
-    if (videoSource == null) {
-      await _releaseProxy();
-      return source;
-    }
+    if (videoSource == null) return fail();
 
     String? audioSource;
     if (source.audioSource case final audio? when (audio.isNotEmpty)) {
-      audioSource = await rewrite(audio);
+      audioSource = await rewrite(audio, MediaKind.audio);
+      // 代理视频配直连音频时，mpv 的 http-proxy 是整条媒体全局的，直连音频
+      // 可能还需要系统代理。宁可整组退回原始源，也不要静默丢掉音轨。
+      if (audioSource == null) return fail();
     }
-    _proxied = true;
-    debugPrint('[prefetch] proxied ${_proxyTokens.length} url(s)');
-    return NetworkSource(videoSource: videoSource, audioSource: audioSource);
+    debugPrint('[prefetch] proxied ${tokens.length} url(s)');
+    return (
+      NetworkSource(videoSource: videoSource, audioSource: audioSource),
+      tokens,
+    );
   }
 
   static String _tokenOf(String url) => Uri.parse(url).pathSegments.first;
@@ -802,6 +829,8 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     Volume? volume,
     bool autoFullScreenFlag = false,
     int? rotate,
+    // 退回直连时置 false，避免再次进入代理
+    bool allowProxy = true,
   }) async {
     try {
       _processing = true;
@@ -834,7 +863,19 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       if (_playerCount == 0) {
         return;
       }
-      final playSource = await _proxySource(dataSource);
+      _proxyDisabled = !allowProxy;
+      _volume = volume;
+      final gen = ++_sourceGen;
+      final (playSource, tokens) = await _proxySource(dataSource);
+      if (gen != _sourceGen) {
+        // 已被后一次切换取代：释放本次注册的 token，且不再碰播放器。
+        for (final token in tokens) {
+          await PrefetchProxy.instance.release(token);
+        }
+        return;
+      }
+      _proxyTokens.addAll(tokens);
+      _proxied = tokens.isNotEmpty;
       // 配置Player 音轨、字幕等等
       await _createVideoController(playSource, seekTo, volume, rotate);
 
@@ -1082,6 +1123,23 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     await ctr.open(media, play: true);
   }
 
+  /// 代理连续打开失败后退回原始直连源，避免在同一地址上无限重试。
+  Future<void> _fallbackToDirect() async {
+    final ctr = _videoPlayerController;
+    if (ctr == null) return;
+    final position = ctr.state.position;
+    debugPrint('[prefetch] fallback to direct source');
+    await _releaseProxy();
+    _proxied = false;
+    await setDataSource(
+      dataSource,
+      seekTo: position,
+      autoplay: true,
+      volume: _volume,
+      allowProxy: false,
+    );
+  }
+
   // 开始播放
   Future<void> _initializePlayer() async {
     if (_instance == null) return;
@@ -1144,6 +1202,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       /// playing
       stream.playing.listen((bool playing) {
         if (playing) {
+          _proxyFailures = 0;
           playerStatus = .playing;
           _stopWakeLockTimer();
           _updatePlaybackState();
@@ -1267,7 +1326,13 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
                   '视频链接打开失败，重试中',
                   displayTime: const Duration(milliseconds: 500),
                 );
-                refreshPlayer();
+                // 代理连续失败两次（约 26s）就退回直连，别在同一地址上死循环。
+                if (_proxied && ++_proxyFailures >= 2) {
+                  _proxyFailures = 0;
+                  unawaited(_fallbackToDirect());
+                } else {
+                  refreshPlayer();
+                }
               }
             }),
           );

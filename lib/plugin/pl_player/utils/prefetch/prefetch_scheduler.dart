@@ -191,7 +191,8 @@ class PrefetchScheduler {
   int get windowBytes => effectiveMaxWorkers * tileBytes;
 
   /// 连接结束（正常或异常）。[newBytes] 为 0 时累计无进展次数。
-  void finishRun(int workerId, {required int newBytes}) {
+  /// [retryAfterMs] 可覆盖本次冷却（上游 429 的 Retry-After）。
+  void finishRun(int workerId, {required int newBytes, int? retryAfterMs}) {
     final start = _runStart.remove(workerId);
     final end = _runEnd.remove(workerId);
     if (start != null && end != null) {
@@ -200,7 +201,10 @@ class PrefetchScheduler {
       }
     }
     _windowBytes[workerId] = 0;
-    _nextConnectAt[workerId] = nowMs() + cooldownMs;
+    final wait = retryAfterMs != null && retryAfterMs > cooldownMs
+        ? retryAfterMs
+        : cooldownMs;
+    _nextConnectAt[workerId] = nowMs() + wait;
     if (newBytes > 0) {
       _zeroStreak[workerId] = 0;
     } else {

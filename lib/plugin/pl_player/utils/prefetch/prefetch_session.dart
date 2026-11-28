@@ -17,22 +17,25 @@ class UpstreamResponse {
     required this.stream,
     this.contentRange,
     this.contentType,
+    this.contentLength,
+    this.retryAfter,
   });
 
   final int statusCode;
   final Stream<List<int>> stream;
   final String? contentRange;
   final String? contentType;
+  final int? contentLength;
+  final String? retryAfter;
 }
 
-typedef UpstreamFetch =
-    Future<UpstreamResponse> Function({
-      required String url,
-      required Map<String, String> headers,
-      required int start,
-      required int? end,
-      required CancelToken cancelToken,
-    });
+typedef UpstreamFetch = Future<UpstreamResponse> Function({
+  required String url,
+  required Map<String, String> headers,
+  required int start,
+  required int? end,
+  required CancelToken cancelToken,
+});
 
 final _contentRangePattern = RegExp(r'^bytes\s+(\d+)-(\d+)/(\d+)$');
 final _unsatisfiedRangePattern = RegExp(r'^bytes\s+\*/(\d+)$');
@@ -70,6 +73,7 @@ class PrefetchSession {
     required this.onIdle,
     required this.nowMs,
     this.freeBytes,
+    this.onDead,
   });
 
   final String url;
@@ -84,10 +88,15 @@ class PrefetchSession {
   /// 返回临时目录剩余字节数，null 表示未知。
   final Future<int?> Function()? freeBytes;
 
+  /// 存储不可用（临时文件被删/磁盘满）时通知外部销毁本会话。
+  final void Function(PrefetchSession session)? onDead;
+
   bool _started = false;
   bool _passthrough = false;
   bool _closed = false;
   bool _storeDead = false;
+  bool _deadNotified = false;
+  bool _storeOpened = false;
   int? _startError;
   int _size = 0;
   String? _contentType;
@@ -117,7 +126,9 @@ class PrefetchSession {
       await _reply(request, HttpStatus.gone, 'session closed');
       return;
     }
-    final spec = parseRangeHeader(request.headers.value(HttpHeaders.rangeHeader));
+    final spec = parseRangeHeader(
+      request.headers.value(HttpHeaders.rangeHeader),
+    );
     final start = switch (spec) {
       ByteRange(:final start) => start,
       SuffixRange() => 0,
@@ -156,7 +167,11 @@ class PrefetchSession {
   Future<void> _handleHead(HttpRequest request) async {
     try {
       await _ensureStarted(0);
-    } catch (_) {}
+    } catch (error) {
+      // 探测失败不能当成 0 字节文件回空 200，否则客户端会把失败当成功。
+      debugPrint('[prefetch] HEAD start failed: $error');
+      _startError ??= HttpStatus.badGateway;
+    }
     final response = request.response;
     if (_startError case final status?) {
       response.statusCode = status;
@@ -185,6 +200,7 @@ class PrefetchSession {
   }
 
   Future<void> _doStart(int offset) async {
+    _startError = null;
     var token = _newToken();
     // 先按原偏移探测总长，拿到总长后再按片长对齐重发，保证写入起点与片首一致。
     var response = await fetch(
@@ -234,11 +250,23 @@ class PrefetchSession {
             return;
           }
         }
+        if (!_acceptStartResponse(response, aligned)) {
+          token.cancel();
+          _startError = HttpStatus.badGateway;
+          debugPrint(
+            '[prefetch] invalid initial response range '
+            '${response.contentRange} want=$aligned',
+          );
+          return;
+        }
         debugPrint(
           '[prefetch] start size=$total threads=${config.threads} '
           'tile=$tile minChunk=${config.minChunkBytes}',
         );
-        await store.open(total);
+        if (!_storeOpened) {
+          _storeOpened = true;
+          if (!await _openStore(total, token)) return;
+        }
         if (_closed) {
           token.cancel();
           await store.close(delete: true);
@@ -273,6 +301,27 @@ class PrefetchSession {
         token.cancel();
         _size = total;
         _started = true;
+        // 首个请求越界时上游只回了总长，仍要建调度器，否则后续请求没有分片可读。
+        if (total > 0) {
+          if (!_storeOpened) {
+            _storeOpened = true;
+            if (!await _openStore(total, token)) return;
+          }
+          if (_closed) {
+            await store.close(delete: true);
+            return;
+          }
+          _scheduler = PrefetchScheduler(
+            totalSize: total,
+            tileBytes: config.tileFor(total),
+            minChunkBytes: config.minChunkBytes,
+            maxWorkers: config.threads,
+            minSpeedBytesPerSec: config.minSpeedBytesPerSec,
+            cooldownMs: config.cooldownMs,
+            nowMs: nowMs,
+          );
+          _spawnWorkers();
+        }
         return;
       }
     }
@@ -281,6 +330,20 @@ class PrefetchSession {
         ? response.statusCode
         : HttpStatus.badGateway;
     debugPrint('[prefetch] start failed status=${response.statusCode}');
+  }
+
+  /// 打开临时文件；失败时整条会话退化为透传，避免 502 循环。
+  Future<bool> _openStore(int total, CancelToken token) async {
+    try {
+      await store.open(total);
+      return true;
+    } catch (error) {
+      debugPrint('[prefetch] store open failed: $error -> passthrough');
+      token.cancel();
+      _passthrough = true;
+      _started = true;
+      return false;
+    }
   }
 
   void _spawnWorkers({UpstreamResponse? initial, CancelToken? initialToken}) {
@@ -383,6 +446,12 @@ class PrefetchSession {
           scheduler.finishRun(id, newBytes: 0);
           continue;
         }
+        if (response.statusCode == HttpStatus.tooManyRequests) {
+          final wait = _retryAfterMs(response.retryAfter);
+          debugPrint('[prefetch] worker#$id 429 wait=${wait}ms');
+          scheduler.finishRun(id, newBytes: 0, retryAfterMs: wait);
+          continue;
+        }
         if (!_acceptWorkerResponse(id, response, from)) {
           scheduler.finishRun(id, newBytes: 0);
           continue;
@@ -390,6 +459,37 @@ class PrefetchSession {
       }
       await _pumpUpstream(id, response, token);
     }
+  }
+
+  static const int _maxRetryAfterMs = 30000;
+
+  int? _retryAfterMs(String? value) {
+    if (value == null) return null;
+    final seconds = int.tryParse(value.trim());
+    if (seconds != null) {
+      return (seconds * 1000).clamp(0, _maxRetryAfterMs);
+    }
+    try {
+      final at = HttpDate.parse(value);
+      final delta = at.difference(DateTime.now()).inMilliseconds;
+      return delta.clamp(0, _maxRetryAfterMs);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// 校验启动阶段的响应确实能从对齐后的片首开始写入。
+  bool _acceptStartResponse(UpstreamResponse response, int from) {
+    if (response.statusCode == HttpStatus.partialContent) {
+      final start = parseContentRangeStart(response.contentRange);
+      final total = parseContentRangeTotal(response.contentRange);
+      return start == from && total == _size;
+    }
+    if (response.statusCode == HttpStatus.ok) {
+      final length = response.contentLength;
+      return length == null || length == _size;
+    }
+    return false;
   }
 
   /// 校验 worker 响应确实从认领起点开始，否则写入会错位。
@@ -407,7 +507,13 @@ class PrefetchSession {
       return true;
     }
     // 200 表示整文件，body 从 0 开始，由 _pumpUpstream 跳过前缀。
-    return response.statusCode == HttpStatus.ok;
+    if (response.statusCode != HttpStatus.ok) return false;
+    final length = response.contentLength;
+    if (length != null && length != _size) {
+      debugPrint('[prefetch] worker#$id 200 length=$length want=$_size');
+      return false;
+    }
+    return true;
   }
 
   Future<void> _pumpUpstream(
@@ -450,6 +556,7 @@ class PrefetchSession {
       if (!_storeDead) {
         _storeDead = true;
         debugPrint('[prefetch] store dead: $error');
+        _notifyDead();
       }
     } catch (_) {
       // 连接中断，按未完成处理。
@@ -479,13 +586,27 @@ class PrefetchSession {
       _touchIdle();
       return;
     }
-    final scheduler = _scheduler;
-    if (scheduler == null) {
-      await _reply(request, HttpStatus.badGateway, 'not started');
-      return;
-    }
     final start = resolved is PartialRange ? resolved.start : 0;
     final end = resolved is PartialRange ? resolved.end : _size - 1;
+    final scheduler = _scheduler;
+    if (scheduler == null) {
+      // 零字节文件没有分片可读：带 Range 回 416，不带 Range 回空 200。
+      // 其余情况（首个请求越界后会话没有调度器）本次直接透传，避免永久 502。
+      if (_size == 0) {
+        if (spec == null) {
+          response.statusCode = HttpStatus.ok;
+        } else {
+          response.statusCode = HttpStatus.requestedRangeNotSatisfiable;
+          response.headers.set(HttpHeaders.contentRangeHeader, 'bytes */0');
+        }
+        response.contentLength = 0;
+        await response.close();
+        _touchIdle();
+        return;
+      }
+      await _handlePassthrough(request, start, end);
+      return;
+    }
 
     final readerId = ++_readerSeq;
     scheduler.addReader(readerId, start);
@@ -530,7 +651,11 @@ class PrefetchSession {
       } catch (_) {}
     } finally {
       scheduler.removeReader(readerId);
-      _touchIdle();
+      if (_storeDead) {
+        _notifyDead();
+      } else {
+        _touchIdle();
+      }
     }
   }
 
@@ -590,6 +715,7 @@ class PrefetchSession {
   }
 
   CancelToken _newToken() {
+    _tokens.removeWhere((token) => token.isCancelled);
     final token = CancelToken();
     _tokens.add(token);
     return token;
@@ -601,8 +727,18 @@ class PrefetchSession {
     _idleTimer = Timer(const Duration(seconds: 30), () => onIdle(this));
   }
 
-  Future<void> close() async {
-    if (_closed) return;
+  void _notifyDead() {
+    if (_deadNotified || _closed) return;
+    _deadNotified = true;
+    onDead?.call(this);
+  }
+
+  Future<void>? _closing;
+
+  /// 幂等：重复调用等待同一次关闭，避免调用方在 worker 退出前就继续。
+  Future<void> close() => _closing ??= _doClose();
+
+  Future<void> _doClose() async {
     _closed = true;
     _idleTimer?.cancel();
     _ticker?.cancel();
