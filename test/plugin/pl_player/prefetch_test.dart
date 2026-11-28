@@ -22,6 +22,7 @@ PrefetchScheduler _scheduler({
   int threads = 4,
   int minSpeed = 200 * 1024,
   int cooldown = 5000,
+  int window = 16 * _mb,
 }) => PrefetchScheduler(
   totalSize: total,
   tileBytes: tileBytes,
@@ -29,6 +30,7 @@ PrefetchScheduler _scheduler({
   maxWorkers: threads,
   minSpeedBytesPerSec: minSpeed,
   cooldownMs: cooldown,
+  prefetchWindowBytes: window,
   nowMs: clock.call,
 );
 
@@ -141,7 +143,8 @@ void main() {
         minChunkMb: 4,
       );
       expect(config.tileBytes, 4 * _mb);
-      expect(config.windowBytes, 16 * _mb);
+      // 前沿覆盖线程数×片长的两倍，至少 16MB。
+      expect(config.windowBytes, 4 * 4 * _mb * 2);
     });
 
     test('tile follows the cooldown budget when larger', () {
@@ -279,8 +282,11 @@ void main() {
         minChunk: 0xC8000,
         cooldown: 0,
         threads: 1,
+        window: 0xC8000,
       );
       expect(scheduler.claim(0), 0); // 占住 tile 0
+      // 播放位置在 tile 1，认领才会落在窗口内。
+      scheduler.addReader(9, 0xC8000);
       for (var i = 0; i < kPrefetchMaxZeroStreak; i++) {
         expect(scheduler.claim(1), 1);
         scheduler.finishRun(1, newBytes: 0);
@@ -337,6 +343,41 @@ void main() {
       expect(scheduler.frontier, 80 * _mb);
       scheduler.updateReader(1, 10 * _mb);
       expect(scheduler.frontier, 10 * _mb);
+    });
+
+    test('claims the tile nearest the playhead after a seek', () {
+      final clock = _Clock();
+      final scheduler = _scheduler(
+        total: 100 * _mb,
+        clock: clock,
+        tileBytes: _mb,
+        threads: 4,
+      )..addReader(1, 0);
+      expect(scheduler.claim(0), 0);
+      // seek 到 60MB：不该再从 0 往后顺序认领
+      scheduler.updateReader(1, 60 * _mb);
+      expect(scheduler.claim(1), 60);
+    });
+
+    test('aborts runs left behind by a seek', () {
+      final clock = _Clock();
+      final scheduler = _scheduler(
+        total: 100 * _mb,
+        clock: clock,
+        tileBytes: _mb,
+        threads: 2,
+        window: 8 * _mb,
+      )..addReader(1, 0);
+      expect(scheduler.claim(0), 0);
+      clock.advance(100);
+      expect(scheduler.tick(), isEmpty);
+      scheduler.updateReader(1, 60 * _mb);
+      // 旧位置的任务落在窗口外，必须立刻断开去认领新位置
+      expect(scheduler.tick(), contains(0));
+      // seek 导致的断开不算网络故障：不吃冷却，立刻可以重新认领
+      scheduler.finishRun(0, newBytes: 0);
+      expect(scheduler.cooldownLeft(0), 0);
+      expect(scheduler.claim(0), 60);
     });
 
     test('released tiles can be claimed again', () {

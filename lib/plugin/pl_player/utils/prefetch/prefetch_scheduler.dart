@@ -37,6 +37,7 @@ class PrefetchScheduler {
     required this.maxWorkers,
     required this.minSpeedBytesPerSec,
     required this.cooldownMs,
+    required this.prefetchWindowBytes,
     required this.nowMs,
   }) : tileCount = (totalSize + tileBytes - 1) ~/ tileBytes,
        blockCount = (totalSize + kPrefetchBlockBytes - 1) ~/ kPrefetchBlockBytes,
@@ -78,6 +79,11 @@ class PrefetchScheduler {
   final int maxWorkers;
   final int minSpeedBytesPerSec;
   final int cooldownMs;
+
+  /// 前沿之后还要预取多少字节。要大于 mpv 的 demuxer 缓存，否则 mpv 读一停
+  /// 预取就跟着停。
+  final int prefetchWindowBytes;
+
   final int Function() nowMs;
 
   final int tileCount;
@@ -98,28 +104,24 @@ class PrefetchScheduler {
   final Map<int, int> _runStart = {};
   final Map<int, int> _runEnd = {};
   final Map<int, int> _readers = {};
+  /// 因播放位置跳走而被主动断开的 worker，重连不该吃冷却。
+  final Set<int> _preempted = {};
 
   bool _closed = false;
 
   bool get closed => _closed;
 
-  int get frontier {
-    if (_readers.isEmpty) return 0;
-    // 跟着最近在动的那条 reader 走：seek 后旧连接还挂着时，取最小偏移会把
-    // 预取钉在旧位置，只能顺序读到位。
-    final active = _activeReader;
-    if (active != null) {
-      final offset = _readers[active];
-      if (offset != null) return offset;
-    }
-    var value = totalSize;
-    for (final offset in _readers.values) {
-      if (offset < value) value = offset;
-    }
-    return value;
-  }
+  /// 播放位置（字节）。只跟着「最近新开的 reader」走。
+  ///
+  /// 不取所有 reader 的最小偏移：seek 后旧连接还挂着时会被钉在旧位置。
+  /// 也不能让任意 reader 的每次读取都抢走位置：mpv 会同时开着读文件头的
+  /// 那条连接，它每 64KB 更新一次，抢过去就等于没有 seek。
+  int get frontier => _playhead.clamp(0, totalSize);
 
+  int _playhead = 0;
   int? _activeReader;
+  int _readerTick = 0;
+  final Map<int, int> _readerTicks = {};
 
   int tileStart(int tile) => tile * tileBytes;
 
@@ -147,17 +149,35 @@ class PrefetchScheduler {
 
   void addReader(int readerId, int offset) {
     _readers[readerId] = offset;
+    _readerTicks[readerId] = ++_readerTick;
     _activeReader = readerId;
+    _playhead = offset;
   }
 
   void updateReader(int readerId, int offset) {
     _readers[readerId] = offset;
-    _activeReader = readerId;
+    _readerTicks[readerId] = ++_readerTick;
+    if (readerId == _activeReader) _playhead = offset;
   }
 
   void removeReader(int readerId) {
     _readers.remove(readerId);
-    if (_activeReader == readerId) _activeReader = null;
+    _readerTicks.remove(readerId);
+    if (_activeReader != readerId) return;
+    _activeReader = null;
+    // 当前 reader 关掉后交给最近还在读的那条，别把位置甩回 0。
+    int? best;
+    var bestTick = -1;
+    for (final entry in _readerTicks.entries) {
+      if (entry.value > bestTick) {
+        bestTick = entry.value;
+        best = entry.key;
+      }
+    }
+    if (best != null) {
+      _activeReader = best;
+      _playhead = _readers[best] ?? _playhead;
+    }
   }
 
   bool get hasReaders => _readers.isNotEmpty;
@@ -168,19 +188,20 @@ class PrefetchScheduler {
     final now = nowMs();
     if (now < (_nextConnectAt[workerId] ?? 0)) return null;
 
-    final from = frontier;
-    var tile = from ~/ tileBytes;
-    while (tile < tileCount && _state[tile] != _pending) {
-      tile++;
-    }
-    if (tile >= tileCount) return null;
+    final head = frontier;
+    final ahead = head + prefetchWindowBytes;
+    // seek 回退后旧位置可能还有没写完的片，向后留一点余量。
+    final behind = head - prefetchWindowBytes ~/ 4;
+    final tile = _nearestPendingTile(head, behind < 0 ? 0 : behind, ahead);
+    if (tile == null) return null;
 
-    final windowEnd = from + windowBytes;
+    // 从最近的片往后并成一段，避免一条连接只搬一片；上限两片，
+    // 让连接尽快回到池子里去认领更靠前的位置。
     var end = tile;
     while (end + 1 < tileCount &&
         _state[end + 1] == _pending &&
-        tileStart(end + 1) < windowEnd &&
-        tileStart(end + 1) - tileStart(tile) < tileBytes * 4) {
+        tileStart(end + 1) < ahead &&
+        tileEnd(end + 1) - tileStart(tile) <= tileBytes * 2) {
       end++;
     }
     // 尾部不足一片时并进这一段，避免末尾再开一条连接。只并入仍空闲的片，
@@ -189,9 +210,6 @@ class PrefetchScheduler {
       while (end + 1 < tileCount && _state[end + 1] == _pending) {
         end++;
       }
-    }
-    if (tileEnd(end) - tileStart(tile) < minChunkBytes && tileEnd(end) < totalSize) {
-      return null;
     }
 
     for (var i = tile; i <= end; i++) {
@@ -205,7 +223,25 @@ class PrefetchScheduler {
     return tile;
   }
 
-  int get windowBytes => effectiveMaxWorkers * tileBytes;
+  int get windowBytes => prefetchWindowBytes;
+
+  /// 找离 [head] 最近的可认领片：先向前（播放推进方向），再向后。
+  ///
+  /// 从前沿顺序向后扫会在 seek 之后白等：worker 守着旧的远端片不放，
+  /// 播放位置附近的片没人认领，首帧要等一整片下载完。
+  int? _nearestPendingTile(int head, int behind, int ahead) {
+    final from = head ~/ tileBytes;
+    for (var d = 0; from + d < tileCount; d++) {
+      final tile = from + d;
+      if (tileStart(tile) >= ahead) break;
+      if (_state[tile] == _pending) return tile;
+    }
+    for (var tile = from - 1; tile >= 0; tile--) {
+      if (tileEnd(tile) <= behind) break;
+      if (_state[tile] == _pending) return tile;
+    }
+    return null;
+  }
 
   /// 连接结束（正常或异常）。[newBytes] 为 0 时累计无进展次数。
   /// [retryAfterMs] 可覆盖本次冷却（上游 429 的 Retry-After）。
@@ -218,6 +254,12 @@ class PrefetchScheduler {
       }
     }
     _windowBytes[workerId] = 0;
+    // seek 换位置导致的断开不是网络故障：立刻重连，也别算进放弃计数。
+    if (_preempted.remove(workerId)) {
+      _nextConnectAt[workerId] = nowMs();
+      _zeroStreak[workerId] = 0;
+      return;
+    }
     final wait = retryAfterMs != null && retryAfterMs > cooldownMs
         ? retryAfterMs
         : cooldownMs;
@@ -242,7 +284,9 @@ class PrefetchScheduler {
     final end = _runEnd.remove(workerId);
     if (start != null && end != null) {
       for (var i = start; i <= end; i++) {
-        if (_state[i] == _claimed) _state[i] = _written;
+        if (_state[i] != _claimed) continue;
+        // 只有整片都真正写进去了才算完成，否则读端会永远等一个没人再认领的洞。
+        _state[i] = _tileWritten[i] >= tileLength(i) ? _written : _pending;
       }
     }
     _windowBytes[workerId] = 0;
@@ -259,7 +303,19 @@ class PrefetchScheduler {
     if (_closed) return const [];
     final now = nowMs();
     final abort = <int>[];
+    final head = frontier;
+    final aheadLimit = head + prefetchWindowBytes;
+    final behindLimit = head - prefetchWindowBytes ~/ 4;
     for (final workerId in _runStart.keys.toList()) {
+      // 播放位置跳走后，落在窗口外的任务不再有用：立刻断开，让 worker
+      // 去认领新位置，重载才不用等旧片跑完。
+      final runStart = tileStart(_runStart[workerId]!);
+      final runEnd = tileEnd(_runEnd[workerId]!);
+      if (runEnd <= behindLimit || runStart >= aheadLimit) {
+        _preempted.add(workerId);
+        abort.add(workerId);
+        continue;
+      }
       final connectAt = _connectAt[workerId] ?? now;
       final lastCheck = _lastCheckAt[workerId] ?? now;
       final elapsed = now - lastCheck;

@@ -1189,6 +1189,9 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
         ...liveBuffer
       else
         ...buffer,
+      // mpv 的 demuxer 缓存满了就停止读流，回环代理下继续合批只会让预取
+      // 一直卡在「等缓冲播放完」，这里关掉回滞让读取持续进行。
+      if (_proxied) 'demuxer-hysteresis-secs': '0',
       'video-rotate': ?rotate?.toString(),
     };
 

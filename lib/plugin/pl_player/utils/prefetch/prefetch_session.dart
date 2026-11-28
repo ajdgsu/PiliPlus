@@ -109,6 +109,11 @@ class PrefetchSession {
   Timer? _idleTimer;
   int _readerSeq = 0;
 
+  /// 探测完成但还没有下游请求时不放 worker，避免从 0 白下载一大段。
+  bool _spawnPending = false;
+  UpstreamResponse? _heldInitial;
+  CancelToken? _heldToken;
+
   bool get closed => _closed;
 
   bool get passthrough => _passthrough;
@@ -116,6 +121,29 @@ class PrefetchSession {
   int get size => _size;
 
   PrefetchScheduler? get scheduler => _scheduler;
+
+  /// 预热：提前跑一次上游探测，省掉首帧前的连接往返。
+  ///
+  /// 失败不能污染会话，否则首个真实请求会一直拿到预热的错误码。
+  Future<void> warmUp() async {
+    if (_started || _closed) return;
+    try {
+      await _ensureStarted(0);
+    } catch (_) {
+      if (!_started && !_closed) _startError = null;
+    }
+  }
+
+  /// 第一个下游请求到达时才真正开始预取。
+  void _flushSpawn() {
+    if (!_spawnPending || _closed) return;
+    _spawnPending = false;
+    final initial = _heldInitial;
+    final token = _heldToken;
+    _heldInitial = null;
+    _heldToken = null;
+    _spawnWorkers(initial: initial, initialToken: token);
+  }
 
   String get _defaultContentType =>
       kind == MediaKind.audio ? 'audio/mp4' : 'video/mp4';
@@ -158,6 +186,7 @@ class PrefetchSession {
       _touchIdle();
       return;
     }
+    _flushSpawn();
     if (_passthrough) {
       var passStart = start;
       int? passEnd = switch (spec) {
@@ -305,11 +334,14 @@ class PrefetchSession {
           maxWorkers: config.threads,
           minSpeedBytesPerSec: config.minSpeedBytesPerSec,
           cooldownMs: config.cooldownMs,
+          prefetchWindowBytes: config.windowBytes,
           nowMs: nowMs,
         );
         _scheduler = scheduler;
         _started = true;
-        _spawnWorkers(initial: response, initialToken: token);
+        _spawnPending = true;
+        _heldInitial = response;
+        _heldToken = token;
         return;
       }
     }
@@ -347,9 +379,10 @@ class PrefetchSession {
             maxWorkers: config.threads,
             minSpeedBytesPerSec: config.minSpeedBytesPerSec,
             cooldownMs: config.cooldownMs,
+            prefetchWindowBytes: config.windowBytes,
             nowMs: nowMs,
           );
-          _spawnWorkers();
+          _spawnPending = true;
         }
         return;
       }
@@ -500,8 +533,25 @@ class PrefetchSession {
   static const int _maxRetryAfterMs = 30000;
 
   /// 下游写入/上游静默的容忍上限，用来发现已经断开的客户端。
-  /// 上下游空闲上限。mpv 暂停时下游 flush 会阻塞，取值要大于正常暂停时长。
-  static const Duration _idleTimeout = Duration(seconds: 60);
+  /// 上下游空闲上限。mpv 暂停或切后台时下游 flush 会阻塞，取值要大于
+  /// 常见的暂停时长；超时后硬断连接而不是干净关闭。
+  static const Duration _idleTimeout = Duration(minutes: 5);
+
+  /// 等待分片写入的上限。超过说明没人再写这段，别让读端无限挂住。
+  static const Duration _waitTimeout = Duration(seconds: 30);
+
+  /// 中途失败时硬断连接。干净 close 会让客户端把截断当成正常 EOF，
+  /// mpv 会把这条流标记成播完，之后再也不出画面（音频流另开，仍正常）。
+  Future<void> _abortResponse(HttpResponse response) async {
+    try {
+      final socket = await response.detachSocket(writeHeaders: false);
+      socket.destroy();
+    } catch (_) {
+      try {
+        await response.close();
+      } catch (_) {}
+    }
+  }
 
   int? _retryAfterMs(String? value) {
     if (value == null) return null;
@@ -678,8 +728,21 @@ class PrefetchSession {
       while (position <= end && !cancelled && !_closed && !_storeDead) {
         final blockEnd = min(position + kPrefetchBlockBytes, end + 1);
         final wait = scheduler.waitRange(position, blockEnd);
-        if (wait != null) await wait;
-        final data = await store.read(position, blockEnd - position);
+        if (wait != null) {
+          await wait.timeout(_waitTimeout, onTimeout: () {
+            throw const PrefetchFailed();
+          });
+        }
+        var data = await store.read(position, blockEnd - position);
+        // 少发字节会让响应短于 Content-Length，客户端会把截断当成 EOF。
+        var tries = 0;
+        while (data.length < blockEnd - position && tries++ < 5) {
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+          data = await store.read(position, blockEnd - position);
+        }
+        if (data.length < blockEnd - position) {
+          throw const FileSystemException('short store read');
+        }
         response.add(data);
         await response.flush().timeout(_idleTimeout);
         position = blockEnd;
@@ -690,9 +753,7 @@ class PrefetchSession {
     } on PrefetchFailed {
       // 放弃的片重新排队，让 worker 再试，避免会话余下生命周期永久读不出。
       scheduler.reviveFailed();
-      try {
-        await response.close().timeout(_idleTimeout);
-      } catch (_) {}
+      await _abortResponse(response);
     } catch (error) {
       // 临时文件被清掉时读会抛 FileSystemException：整条会话作废，让下一个
       // 请求重建，否则会一直读同一个已删除的文件。
@@ -701,9 +762,7 @@ class PrefetchSession {
         debugPrint('[prefetch] store read failed: $error');
         _notifyDead();
       }
-      try {
-        await response.close().timeout(_idleTimeout);
-      } catch (_) {}
+      await _abortResponse(response);
     } finally {
       scheduler.removeReader(readerId);
       if (_storeDead) {
@@ -811,9 +870,8 @@ class PrefetchSession {
       }
       await response.close().timeout(_idleTimeout);
     } catch (_) {
-      try {
-        await response.close().timeout(_idleTimeout);
-      } catch (_) {}
+      // 已经发过 headers 的响应不能干净关闭，否则客户端把截断当成 EOF。
+      await _abortResponse(response);
     } finally {
       if (!token.isCancelled) token.cancel();
       _touchIdle();

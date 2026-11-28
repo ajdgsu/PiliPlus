@@ -258,6 +258,8 @@ class PrefetchProxy {
         return null;
       }
       _sessions[token] = session;
+      // 提前探测总长：mpv 的首个请求往往在几百毫秒后才到，先把上游往返付掉。
+      unawaited(session.warmUp());
       return session;
     } finally {
       _creating.remove(token);
