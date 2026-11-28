@@ -792,6 +792,7 @@ class VideoDetailController extends GetxController
       },
       width: firstVideo.width,
       height: firstVideo.height,
+      // 响度参数要跟着走，否则重开（听视频、后台恢复）后音频归一化会丢。
       volume: volume,
       autoFullScreenFlag: autoFullScreenFlag,
       rotate: _rotate,

@@ -860,21 +860,27 @@ abstract final class Pref {
   static double get liveBufferSec =>
       _setting.get(SettingBoxKey.liveBufferSec, defaultValue: 0.0);
 
+  /// 导入的 settings.json 里数值可能是 int 也可能是 double，统一按 num 读。
+
   /// 点播多线程预取线程数，1 表示关闭
   static int get prefetchThreads =>
-      _setting.get(SettingBoxKey.prefetchThreads, defaultValue: 4);
+      (_setting.get(SettingBoxKey.prefetchThreads, defaultValue: 4) as num)
+          .toInt();
 
   /// 单条连接低于该速度（KB/s）就断开重连，0 表示不检测
   static int get prefetchMinSpeed =>
-      _setting.get(SettingBoxKey.prefetchMinSpeed, defaultValue: 200);
+      (_setting.get(SettingBoxKey.prefetchMinSpeed, defaultValue: 200) as num)
+          .toInt();
 
   /// 断开后重连的冷却时间（s）
   static int get prefetchCooldown =>
-      _setting.get(SettingBoxKey.prefetchCooldown, defaultValue: 5);
+      (_setting.get(SettingBoxKey.prefetchCooldown, defaultValue: 5) as num)
+          .toInt();
 
   /// 单个分片的最小字节数（MB）
   static double get prefetchMinChunk =>
-      _setting.get(SettingBoxKey.prefetchMinChunk, defaultValue: 1.0);
+      (_setting.get(SettingBoxKey.prefetchMinChunk, defaultValue: 1.0) as num)
+          .toDouble();
 
   static Map<String, String> initBuffer([double playbackSpeed = 1.0]) {
     final bufSec = Pref.bufferSec * playbackSpeed;

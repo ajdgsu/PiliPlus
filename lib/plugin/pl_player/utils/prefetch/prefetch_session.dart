@@ -707,6 +707,13 @@ class PrefetchSession {
   ) async {
     final token = _newToken();
     final response = request.response;
+    // 下游断开（seek/切源）时上游 fetch 可能还卡在建连阶段，这里主动取消。
+    unawaited(
+      response.done.then<void>(
+        (_) => token.cancel(),
+        onError: (Object _) => token.cancel(),
+      ),
+    );
     try {
       final upstream = await fetch(
         url: url,
