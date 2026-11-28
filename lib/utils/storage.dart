@@ -90,14 +90,15 @@ abstract final class GStorage {
   static Future<List<void>> importAllJsonSettings(
     Map<String, dynamic> map,
   ) {
-    Map<dynamic, dynamic> boxOf(Box<dynamic> box) {
-      final value = map[box.name];
-      return value is Map ? value : const {};
+    // 先校验再清空，格式不对时旧设置还在。
+    final settingData = map[setting.name];
+    final videoData = map[video.name];
+    if (settingData is! Map || videoData is! Map) {
+      throw ArgumentError('设置数据格式不正确');
     }
-
     return Future.wait([
-      setting.clear().then((_) => setting.putAll(boxOf(setting))),
-      video.clear().then((_) => video.putAll(boxOf(video))),
+      setting.clear().then((_) => setting.putAll(settingData)),
+      video.clear().then((_) => video.putAll(videoData)),
     ]);
   }
 

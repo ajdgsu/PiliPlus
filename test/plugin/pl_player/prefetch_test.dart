@@ -50,6 +50,12 @@ void main() {
       expect((parseRangeHeader('bytes=-500') as SuffixRange).length, 500);
     });
 
+    test('unit is case and space insensitive', () {
+      expect((parseRangeHeader('Bytes=100-199') as ByteRange).end, 199);
+      expect((parseRangeHeader('BYTES=-500') as SuffixRange).length, 500);
+      expect((parseRangeHeader('bytes = 100-199') as ByteRange).start, 100);
+    });
+
     test('rejects malformed and multi range', () {
       expect(parseRangeHeader(null), isNull);
       expect(parseRangeHeader('items=0-1'), isNull);

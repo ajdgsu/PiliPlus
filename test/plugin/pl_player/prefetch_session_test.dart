@@ -442,6 +442,38 @@ void main() {
     expect(data, _body());
   });
 
+  test('passthrough trims an upstream that ignores Range', () async {
+    final harness = await _Harness.start(supportsRange: false);
+    addTearDown(harness.close);
+    final client = HttpClient();
+    final request = await client.getUrl(Uri.parse(harness.url));
+    request.headers.set(HttpHeaders.rangeHeader, 'bytes=1000-1999');
+    final response = await request.close();
+    expect(response.statusCode, HttpStatus.partialContent);
+    expect(response.headers.value(HttpHeaders.contentRangeHeader),
+        'bytes 1000-1999/$_size');
+    final builder = BytesBuilder();
+    await for (final chunk in response) {
+      builder.add(chunk);
+    }
+    client.close();
+    expect(builder.takeBytes(), Uint8List.sublistView(_body(), 1000, 2000));
+  });
+
+  test('passthrough answers 416 past the end', () async {
+    final harness = await _Harness.start(supportsRange: false);
+    addTearDown(harness.close);
+    final client = HttpClient();
+    final request = await client.getUrl(Uri.parse(harness.url));
+    request.headers.set(HttpHeaders.rangeHeader, 'bytes=$_size-');
+    final response = await request.close();
+    expect(response.statusCode, HttpStatus.requestedRangeNotSatisfiable);
+    expect(response.headers.value(HttpHeaders.contentRangeHeader),
+        'bytes */$_size');
+    await response.drain<void>();
+    client.close();
+  });
+
   test('a worker answered with 200 still writes at the right offset', () async {
     final harness = await _Harness.start();
     addTearDown(harness.close);

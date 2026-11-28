@@ -490,7 +490,8 @@ class PrefetchSession {
   static const int _maxRetryAfterMs = 30000;
 
   /// 下游写入/上游静默的容忍上限，用来发现已经断开的客户端。
-  static const Duration _passthroughIdle = Duration(seconds: 20);
+  /// 上下游空闲上限。mpv 暂停时下游 flush 会阻塞，取值要大于正常暂停时长。
+  static const Duration _idleTimeout = Duration(seconds: 60);
 
   int? _retryAfterMs(String? value) {
     if (value == null) return null;
@@ -670,17 +671,17 @@ class PrefetchSession {
         if (wait != null) await wait;
         final data = await store.read(position, blockEnd - position);
         response.add(data);
-        await response.flush().timeout(_passthroughIdle);
+        await response.flush().timeout(_idleTimeout);
         position = blockEnd;
         // 让 frontier 跟着读取位置走，预取窗口才能跟着播放推进。
         scheduler.updateReader(readerId, position);
       }
-      await response.close().timeout(_passthroughIdle);
+      await response.close().timeout(_idleTimeout);
     } on PrefetchFailed {
       // 放弃的片重新排队，让 worker 再试，避免会话余下生命周期永久读不出。
       scheduler.reviveFailed();
       try {
-        await response.close().timeout(_passthroughIdle);
+        await response.close().timeout(_idleTimeout);
       } catch (_) {}
     } catch (error) {
       // 临时文件被清掉时读会抛 FileSystemException：整条会话作废，让下一个
@@ -691,7 +692,7 @@ class PrefetchSession {
         _notifyDead();
       }
       try {
-        await response.close().timeout(_passthroughIdle);
+        await response.close().timeout(_idleTimeout);
       } catch (_) {}
     } finally {
       scheduler.removeReader(readerId);
@@ -725,30 +726,79 @@ class PrefetchSession {
         end: end,
         cancelToken: token,
       );
-      response.statusCode = upstream.statusCode;
       if (upstream.contentType != null) {
         response.headers.set(
           HttpHeaders.contentTypeHeader,
           upstream.contentType!,
         );
       }
-      if (upstream.contentRange != null) {
-        response.headers.set(
-          HttpHeaders.contentRangeHeader,
-          upstream.contentRange!,
-        );
+      // 上游忽略 Range 回了 200 时，按请求区间自己裁，别把整文件塞给 mpv。
+      final total = upstream.contentLength ?? (_size > 0 ? _size : null);
+      var skip = 0;
+      int? limit;
+      if (upstream.statusCode == HttpStatus.ok && (start > 0 || end != null)) {
+        if (total != null) {
+          if (_size == 0) _size = total;
+          if (start >= total) {
+            response.statusCode = HttpStatus.requestedRangeNotSatisfiable;
+            response.headers.set(
+              HttpHeaders.contentRangeHeader,
+              'bytes */$total',
+            );
+            await response.close().timeout(_idleTimeout);
+            return;
+          }
+          final last = end == null || end >= total ? total - 1 : end;
+          response.statusCode = HttpStatus.partialContent;
+          response.headers
+            ..set(HttpHeaders.contentRangeHeader, 'bytes $start-$last/$total')
+            ..set(HttpHeaders.acceptRangesHeader, 'bytes');
+          response.contentLength = last - start + 1;
+          skip = start;
+          limit = last - start + 1;
+        }
+        // 总长未知（chunked）时只能原样回 200 全文件。
+      } else {
+        response.statusCode = upstream.statusCode;
+        if (upstream.contentRange != null) {
+          response.headers.set(
+            HttpHeaders.contentRangeHeader,
+            upstream.contentRange!,
+          );
+        }
+        if (upstream.contentLength != null) {
+          response.contentLength = upstream.contentLength!;
+        }
       }
       response.bufferOutput = false;
       // 下游断开后 socket 被销毁，写入会被静默丢弃、flush 永不完成，
       // 而 response.done 要等 close() 才触发，只能靠超时发现。
-      await for (final chunk in upstream.stream.timeout(_passthroughIdle)) {
-        response.add(chunk);
-        await response.flush().timeout(_passthroughIdle);
+      await for (final chunk in upstream.stream.timeout(_idleTimeout)) {
+        var data = chunk;
+        if (skip > 0) {
+          if (data.length <= skip) {
+            skip -= data.length;
+            continue;
+          }
+          data = data.sublist(skip);
+          skip = 0;
+        }
+        if (limit != null) {
+          if (data.length >= limit) {
+            data = data.sublist(0, limit);
+            limit = 0;
+          } else {
+            limit -= data.length;
+          }
+        }
+        response.add(data);
+        await response.flush().timeout(_idleTimeout);
+        if (limit == 0) break;
       }
-      await response.close().timeout(_passthroughIdle);
+      await response.close().timeout(_idleTimeout);
     } catch (_) {
       try {
-        await response.close().timeout(_passthroughIdle);
+        await response.close().timeout(_idleTimeout);
       } catch (_) {}
     } finally {
       if (!token.isCancelled) token.cancel();

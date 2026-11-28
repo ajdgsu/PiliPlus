@@ -699,8 +699,11 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   /// 数据源切换序号，用于丢弃被后一次调用取代的旧调用。
   int _sourceGen = 0;
 
-  /// 代理连续打开失败次数；超限后退回直连。
-  int _proxyFailures = 0;
+  /// 播放中断后的重载次数；播放成功或换源时清零。
+  int _reloadFailures = 0;
+
+  /// 重试次数用尽的提示只弹一次。
+  bool _reloadGaveUp = false;
 
   /// 正在原地重开同一媒体：`open` 会先把位置复位成 0，别让进度条回退。
   bool _reopening = false;
@@ -851,6 +854,8 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   }) {
     final gen = ++_sourceGen;
     _endedEarly = false;
+    _reloadFailures = 0;
+    _reloadGaveUp = false;
     // 前一次 open 若挂死，别让后面的切换无限排队；mpv 的 open 本身是 FIFO 的，
     // 超时后并行推进也不会乱序。
     final next = _loadChain.timeout(kLoadChainTimeout, onTimeout: () {}).then(
@@ -1242,11 +1247,21 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     }
   }
 
-  /// 播放中断后 3s 重载一次；错误与提前 EOF 共用，3s 内只排一次。
+  /// 播放中断后重载。次数与间隔沿用「连接重试次数 / 连接重试间隔」设置，
+  /// 错误与提前 EOF 共用，排队期间只排一次。
   void _scheduleReload() {
     if (_reloadScheduled) return;
+    final maxTries = Pref.retryCount;
+    // 还走代理时次数用尽可以退回直连，直连也用尽才放弃。
+    if (_reloadFailures >= maxTries && !_proxied) {
+      if (!_reloadGaveUp) {
+        _reloadGaveUp = true;
+        SmartDialog.showToast('视频加载失败，重试次数已用尽');
+      }
+      return;
+    }
     _reloadScheduled = true;
-    Timer(const Duration(seconds: 3), () {
+    Timer(Duration(milliseconds: Pref.retryDelay), () {
       _reloadScheduled = false;
       // 提前 EOF 说明播放已经停了，缓冲量不作数；普通错误仍要求确实卡住。
       if (buffered.value != 0 && !_endedEarly) return;
@@ -1255,13 +1270,13 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
         '视频链接打开失败，重试中',
         displayTime: const Duration(milliseconds: 500),
       );
-      // 代理连续失败两次（约 26s）就退回直连，别在同一地址上死循环。
-      if (_proxied && ++_proxyFailures >= 2) {
-        _proxyFailures = 0;
+      if (_reloadFailures >= maxTries) {
+        // 重试次数用尽还走代理就退回直连，别在同一地址上死循环。
         unawaited(_fallbackToDirect());
-      } else {
-        refreshPlayer();
+        return;
       }
+      _reloadFailures++;
+      refreshPlayer();
     });
   }
 
@@ -1364,7 +1379,8 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       /// playing
       stream.playing.listen((bool playing) {
         if (playing) {
-          _proxyFailures = 0;
+          _reloadFailures = 0;
+          _reloadGaveUp = false;
           playerStatus = .playing;
           _stopWakeLockTimer();
           _updatePlaybackState();
