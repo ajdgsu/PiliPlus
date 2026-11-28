@@ -139,6 +139,8 @@ Future<UpstreamResponse> _fetch({
     stream: response,
     contentRange: response.headers.value(HttpHeaders.contentRangeHeader),
     contentType: response.headers.value(HttpHeaders.contentTypeHeader),
+    contentLength: response.contentLength >= 0 ? response.contentLength : null,
+    retryAfter: response.headers.value(HttpHeaders.retryAfterHeader),
   );
 }
 

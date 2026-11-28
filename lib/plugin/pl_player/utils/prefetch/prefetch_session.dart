@@ -449,10 +449,13 @@ class PrefetchSession {
         if (response.statusCode == HttpStatus.tooManyRequests) {
           final wait = _retryAfterMs(response.retryAfter);
           debugPrint('[prefetch] worker#$id 429 wait=${wait}ms');
+          // 丢弃响应前先断开，否则重复 429 会一直占着上游连接。
+          token.cancel();
           scheduler.finishRun(id, newBytes: 0, retryAfterMs: wait);
           continue;
         }
         if (!_acceptWorkerResponse(id, response, from)) {
+          token.cancel();
           scheduler.finishRun(id, newBytes: 0);
           continue;
         }
