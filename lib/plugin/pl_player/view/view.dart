@@ -371,7 +371,7 @@ class _PLVideoPlayerState extends State<PLVideoPlayer>
   void _resumeAfterBackground(Duration away) {
     debugPrint('[player] resume after ${away.inSeconds}s');
     if (away > const Duration(seconds: 20)) {
-      final refreshed = plPlayerController.refreshPlayer();
+      final refreshed = plPlayerController.reloadFromScratch();
       if (refreshed != null) {
         // 重开失败、或被期间发生的切源取消，都要退回普通续播，别把人晾在暂停态。
         unawaited(

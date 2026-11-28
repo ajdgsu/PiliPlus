@@ -1225,6 +1225,22 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     return next;
   }
 
+  /// 后台回来时整条重建（含视频输出）。只重开媒体常常救不回已经失效的
+  /// 画面/音频输出，表现为冻结或静音。
+  Future<void>? reloadFromScratch() {
+    if (dataSource is FileSource) return null;
+    final ctr = _videoPlayerController;
+    if (ctr == null) return null;
+    final position = ctr.state.position;
+    return setDataSource(
+      dataSource,
+      seekTo: position,
+      autoplay: true,
+      volume: _volume,
+      allowProxy: !_proxyDisabled,
+    );
+  }
+
   Future<void> _reopen(Player ctr, int gen) async {
     var media = ctr.current.last;
     if (_proxied) {
