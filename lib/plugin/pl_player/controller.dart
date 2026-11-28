@@ -921,6 +921,9 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
         _clearPreview();
       }
       cancelLongPressTimer();
+      // 在 pause 的 await 之前赋值：被取代的旧任务恢复后不会再覆盖新任务的值。
+      _proxyDisabled = !allowProxy;
+      _volume = volume;
       if (_videoPlayerController != null &&
           _videoPlayerController!.state.playing) {
         await pause(notify: false);
@@ -929,8 +932,6 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       if (_playerCount == 0) {
         return true;
       }
-      _proxyDisabled = !allowProxy;
-      _volume = volume;
       final (playSource, tokens) = await _proxySource(dataSource);
       if (gen != _sourceGen) {
         // 已被后一次切换取代：释放本次注册的 token，且不再碰播放器。
