@@ -1361,8 +1361,15 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       // 提前 EOF 说明播放已经停了，缓冲量不作数；普通错误仍要求确实卡住。
       // 直播的缓冲量没有参考意义，直接重连。
       if (!isLive) {
-        if (buffered.value != 0 && !_endedEarly) return;
-        if (!isBuffering.value && !_endedEarly) return;
+        // 丢弃这次排队时要放掉节流键，否则紧接着的真卡顿会被节流吞掉。
+        if (buffered.value != 0 && !_endedEarly) {
+          EasyThrottle.cancel('controllerStream.error.listen');
+          return;
+        }
+        if (!isBuffering.value && !_endedEarly) {
+          EasyThrottle.cancel('controllerStream.error.listen');
+          return;
+        }
       }
       SmartDialog.showToast(
         '视频链接打开失败，重试中',
@@ -1607,6 +1614,8 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
         }
         if (isLive) {
           if (event.startsWith('tcp: ffurl_read returned ') ||
+              event.startsWith('http: Error reading HTTP response') ||
+              event.startsWith('Seek failed') ||
               event.startsWith("Failed to open https://") ||
               event.startsWith("Failed to open http://") ||
               event.startsWith("Can not open external file https://") ||
