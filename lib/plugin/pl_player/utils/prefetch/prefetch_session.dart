@@ -489,6 +489,9 @@ class PrefetchSession {
 
   static const int _maxRetryAfterMs = 30000;
 
+  /// 下游写入/上游静默的容忍上限，用来发现已经断开的客户端。
+  static const Duration _passthroughIdle = Duration(seconds: 20);
+
   int? _retryAfterMs(String? value) {
     if (value == null) return null;
     final seconds = int.tryParse(value.trim());
@@ -667,7 +670,7 @@ class PrefetchSession {
         if (wait != null) await wait;
         final data = await store.read(position, blockEnd - position);
         response.add(data);
-        await response.flush();
+        await response.flush().timeout(_passthroughIdle);
         position = blockEnd;
         // 让 frontier 跟着读取位置走，预取窗口才能跟着播放推进。
         scheduler.updateReader(readerId, position);
@@ -736,9 +739,11 @@ class PrefetchSession {
         );
       }
       response.bufferOutput = false;
-      await for (final chunk in upstream.stream) {
+      // 下游断开后 socket 被销毁，写入会被静默丢弃、flush 永不完成，
+      // 而 response.done 要等 close() 才触发，只能靠超时发现。
+      await for (final chunk in upstream.stream.timeout(_passthroughIdle)) {
         response.add(chunk);
-        await response.flush();
+        await response.flush().timeout(_passthroughIdle);
       }
       await response.close();
     } catch (_) {

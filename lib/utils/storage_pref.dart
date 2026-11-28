@@ -847,40 +847,49 @@ abstract final class Pref {
       _setting.get(SettingBoxKey.enableLongShowControl, defaultValue: false);
 
   static double get bufferSize =>
-      _setting.get(SettingBoxKey.bufferSize, defaultValue: 4.0);
+      readDoublePref(SettingBoxKey.bufferSize, 4.0);
 
   static double get bufferSec =>
-      _setting.get(SettingBoxKey.bufferSec, defaultValue: 16.0);
+      readDoublePref(SettingBoxKey.bufferSec, 16.0);
 
   /// 直播流前向缓冲区大小（MB），0 表示跟随 [bufferSize] 的两倍
   static double get liveBufferSize =>
-      _setting.get(SettingBoxKey.liveBufferSize, defaultValue: 0.0);
+      readDoublePref(SettingBoxKey.liveBufferSize, 0.0);
 
   /// 直播流缓冲时长上限（s），0 表示不限制
   static double get liveBufferSec =>
-      _setting.get(SettingBoxKey.liveBufferSec, defaultValue: 0.0);
+      readDoublePref(SettingBoxKey.liveBufferSec, 0.0);
 
-  /// 导入的 settings.json 里数值可能是 int 也可能是 double，统一按 num 读。
+  /// 导入的 settings.json 里数值可能是 int、double 甚至字符串，统一容错读取。
+  static int readIntPref(String key, int defVal) {
+    final value = _setting.get(key, defaultValue: defVal);
+    if (value is num) return value.toInt();
+    if (value is String) return int.tryParse(value) ?? defVal;
+    return defVal;
+  }
+
+  static double readDoublePref(String key, double defVal) {
+    final value = _setting.get(key, defaultValue: defVal);
+    if (value is num) return value.toDouble();
+    if (value is String) return double.tryParse(value) ?? defVal;
+    return defVal;
+  }
 
   /// 点播多线程预取线程数，1 表示关闭
   static int get prefetchThreads =>
-      (_setting.get(SettingBoxKey.prefetchThreads, defaultValue: 4) as num)
-          .toInt();
+      readIntPref(SettingBoxKey.prefetchThreads, 4);
 
   /// 单条连接低于该速度（KB/s）就断开重连，0 表示不检测
   static int get prefetchMinSpeed =>
-      (_setting.get(SettingBoxKey.prefetchMinSpeed, defaultValue: 200) as num)
-          .toInt();
+      readIntPref(SettingBoxKey.prefetchMinSpeed, 200);
 
   /// 断开后重连的冷却时间（s）
   static int get prefetchCooldown =>
-      (_setting.get(SettingBoxKey.prefetchCooldown, defaultValue: 5) as num)
-          .toInt();
+      readIntPref(SettingBoxKey.prefetchCooldown, 5);
 
   /// 单个分片的最小字节数（MB）
   static double get prefetchMinChunk =>
-      (_setting.get(SettingBoxKey.prefetchMinChunk, defaultValue: 1.0) as num)
-          .toDouble();
+      readDoublePref(SettingBoxKey.prefetchMinChunk, 1.0);
 
   static Map<String, String> initBuffer([double playbackSpeed = 1.0]) {
     final bufSec = Pref.bufferSec * playbackSpeed;

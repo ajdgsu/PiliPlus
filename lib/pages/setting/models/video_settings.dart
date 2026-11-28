@@ -705,7 +705,7 @@ Future<void> _showIntDialog(
   required String suffix,
 }) async {
   // 导入的 JSON 里可能是 int 也可能是 double。
-  final current = (GStorage.setting.get(key) as num? ?? defVal).toInt();
+  final current = Pref.readIntPref(key, defVal);
   final res = await showDialog<double>(
     context: context,
     builder: (context) => SliderDialog(
@@ -764,9 +764,7 @@ Future<void> _showPrefetchMinChunkDialog(
   BuildContext context,
   VoidCallback setState,
 ) async {
-  final current =
-      (GStorage.setting.get(SettingBoxKey.prefetchMinChunk) as num? ?? 1.0)
-          .toDouble();
+  final current = Pref.readDoublePref(SettingBoxKey.prefetchMinChunk, 1.0);
   final res = await showDialog<double>(
     context: context,
     builder: (context) => SliderDialog(
