@@ -360,8 +360,15 @@ class _PLVideoPlayerState extends State<PLVideoPlayer>
     if (_pauseDueToPauseUponEnteringBackgroundMode) {
       _pauseDueToPauseUponEnteringBackgroundMode = false;
       _resumeAfterBackground(away);
-    } else if (plPlayerController.videoPlayerController?.state.playing ==
-        true) {
+      return;
+    }
+    final player = plPlayerController.videoPlayerController;
+    if (player == null || plPlayerController.playerStatus.isCompleted) return;
+    // 还在播，或者后台里卡住了（没在播但在缓冲）：都要重开一次。
+    // 只认「在播」的话，后台卡死的播放器回来以后就一直冻着。
+    if (player.state.playing ||
+        (away > const Duration(seconds: 20) &&
+            plPlayerController.isBuffering.value)) {
       _resumeAfterBackground(away);
     }
   }

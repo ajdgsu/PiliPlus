@@ -75,6 +75,10 @@ import 'package:window_manager/window_manager.dart';
 typedef PlayCallback = Future<void>? Function();
 typedef PlayOwner = ({String tag, Type? type});
 
+/// 重开后开播前最多垫这么久的缓冲。重开时缓存是空的，直接开播会撞到末尾；
+/// 上限压到 100ms，正常网络下几乎不增加首帧延迟。
+const Duration kReopenBufferWait = Duration(milliseconds: 100);
+
 class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   Player? _videoPlayerController;
   VideoController? _videoController;
@@ -1391,9 +1395,29 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     if (gen != _sourceGen) return;
     _beginReopen(ctr.state.position);
     try {
-      await _openAt(ctr, media, play: true, expectStart: startPos, gen: gen);
+      // 先不播：重开后缓存是空的，立刻开播会直接撞到缓存末尾卡住。
+      // 等垫起一点缓冲再开始，画面才不会在开头停住。
+      await _openAt(ctr, media, play: false, expectStart: startPos, gen: gen);
+      if (gen != _sourceGen) return;
+      await _awaitBuffer(startPos);
+      if (gen != _sourceGen) return;
+      await ctr.play();
     } finally {
       _endReopen();
+    }
+  }
+
+  /// 等播放位置之后垫出一点缓冲，最多等 [kReopenBufferWait]。
+  Future<void> _awaitBuffer(Duration? target) async {
+    final from =
+        target?.inSeconds ??
+        _videoPlayerController?.state.position.inSeconds ??
+        0;
+    final deadline = DateTime.now().add(kReopenBufferWait);
+    while (DateTime.now().isBefore(deadline)) {
+      // 已经垫住就不等了：正常网络下这里直接返回，不增加延迟。
+      if (buffered.value > from) return;
+      await Future<void>.delayed(const Duration(milliseconds: 20));
     }
   }
 
@@ -1508,8 +1532,13 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     }
     _initVideoFit();
 
-    // 自动播放
+    // 自动播放。先等一点缓冲再开播：刚 open 完缓存是空的，立刻播会撞到
+    // 缓存末尾卡住（重载后尤其明显），最多等 kReopenBufferWait。
     if (_autoPlay) {
+      if (_videoPlayerController case final player?) {
+        await _awaitBuffer(player.state.position);
+        if (_instance == null) return;
+      }
       playIfExists();
     }
   }
@@ -1561,6 +1590,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
         '[pl] state status=${playerStatus.name} '
         'pos=${p?.state.position.inMilliseconds} '
         'playing=${p?.state.playing} buf=${isBuffering.value} '
+        'buffered=${buffered.value} '
         'dur=${p?.state.duration.inMilliseconds}',
       );
     });
