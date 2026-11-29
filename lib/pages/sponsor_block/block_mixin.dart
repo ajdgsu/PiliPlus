@@ -59,13 +59,21 @@ mixin BlockMixin on GetxController {
   bool get isFileSource => false;
   late final isBlock = isUgc || !blockConfig.enablePgcSkip;
 
+  /// 最近一次查询的标识。切视频后旧请求才回来时，靠它丢掉过期结果。
+  String? _sbQuery;
+
   Future<void> querySponsorBlock({
     required String bvid,
     required int cid,
   }) async {
     resetBlock();
+    final key = '$bvid/$cid';
+    _sbQuery = key;
 
     final result = await SponsorBlock.getSkipSegments(bvid: bvid, cid: cid);
+    // 期间切过视频或已经重置：这份数据属于上一个视频，套上去会按旧时间轴
+    // 跳过，表现成没有广告的视频也被「跳过广告」。
+    if (isClosed || _sbQuery != key) return;
     switch (result) {
       case Success<List<SegmentItemModel>>(:final response):
         handleSBData(response);
@@ -444,6 +452,8 @@ mixin BlockMixin on GetxController {
   }
 
   void resetBlock() {
+    // 在途的查询结果一律作废，避免旧视频的分段落到新视频上。
+    _sbQuery = null;
     cancelBlockListener();
     _lastBlockPos = null;
     videoLabel?.value = '';
