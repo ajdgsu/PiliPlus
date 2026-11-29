@@ -770,9 +770,9 @@ class PrefetchSession {
       ..contentLength = end - start + 1
       ..bufferOutput = false;
 
+    var position = start;
     try {
       await response.flush().timeout(_idleTimeout);
-      var position = start;
       while (position <= end && !cancelled && !_closed && !_storeDead) {
         final blockEnd = min(position + kPrefetchBlockBytes, end + 1);
         final wait = scheduler.waitRange(position, blockEnd);
@@ -800,9 +800,11 @@ class PrefetchSession {
       await response.close().timeout(_idleTimeout);
     } on PrefetchFailed {
       // 放弃的片重新排队，让 worker 再试，避免会话余下生命周期永久读不出。
+      debugPrint('[prefetch/${kind.name}] reader#$readerId failed');
       scheduler.reviveFailed();
       await _abortResponse(response);
     } catch (error) {
+      debugPrint('[prefetch/${kind.name}] reader#$readerId error $error');
       // 临时文件被清掉时读会抛 FileSystemException：整条会话作废，让下一个
       // 请求重建，否则会一直读同一个已删除的文件。
       if (error is FileSystemException && !_storeDead) {
@@ -812,7 +814,10 @@ class PrefetchSession {
       }
       await _abortResponse(response);
     } finally {
-      debugPrint('[prefetch/${kind.name}] reader#$readerId close');
+      debugPrint(
+        '[prefetch/${kind.name}] reader#$readerId close '
+        'at=$position/$end cancelled=$cancelled size=$_size',
+      );
       scheduler.removeReader(readerId);
       if (_storeDead) {
         _notifyDead();
@@ -945,10 +950,14 @@ class PrefetchSession {
     return token;
   }
 
+  /// 无读端多久后销毁。切后台时 mpv 会断开连接，但回来时要重载同一地址：
+  /// 留够时间，重载就能复用会话和临时文件，不必从空缓存重新下载。
+  static const Duration _idleClose = Duration(minutes: 10);
+
   void _touchIdle() {
     _idleTimer?.cancel();
     if (_closed) return;
-    _idleTimer = Timer(const Duration(seconds: 30), () {
+    _idleTimer = Timer(_idleClose, () {
       // 下游还连着（暂停、卡顿等待中）就别销毁，否则恢复时要从头重新拉。
       if (_scheduler?.hasReaders ?? false) {
         _touchIdle();

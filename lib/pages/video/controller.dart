@@ -335,9 +335,15 @@ class VideoDetailController extends GetxController
   final isLoginVideo = Accounts.get(AccountType.video).isLogin;
 
   late final watchProgress = GStorage.watchProgress;
+
+  /// 记下本地播放位置。无痕模式下服务端拿不到进度，页面重建后只能靠它续播。
   void cacheLocalProgress() {
+    if (plPlayerController.isLive) return;
+    final total = isFileSource
+        ? entry.totalTimeMilli
+        : plPlayerController.durationInMilliseconds;
     if (plPlayerController.playerStatus.isCompleted) {
-      watchProgress.put(cid.value.toString(), entry.totalTimeMilli);
+      watchProgress.put(cid.value.toString(), total);
     } else if (playedTime case final playedTime?) {
       watchProgress.put(cid.value.toString(), playedTime.inMilliseconds);
     }
@@ -911,8 +917,14 @@ class VideoDetailController extends GetxController
         final progress = args.remove('progress');
         if (progress != null) {
           defaultST = Duration(milliseconds: progress);
-        } else {
+        } else if (data.lastPlayTime > 0) {
           defaultST = Duration(milliseconds: data.lastPlayTime);
+        } else if (watchProgress.get(cid.value.toString()) case final local?
+            when local > 0) {
+          // 无痕模式下服务端没有进度，退回本地记的位置，别从 0 重来。
+          defaultST = Duration(milliseconds: local);
+        } else {
+          defaultST = Duration.zero;
         }
       }
 
@@ -1294,9 +1306,7 @@ class VideoDetailController extends GetxController
   @override
   void onClose() {
     cid.close();
-    if (isFileSource) {
-      cacheLocalProgress();
-    }
+    cacheLocalProgress();
     introScrollCtr?.dispose();
     introScrollCtr = null;
     tabCtr.dispose();
@@ -1310,9 +1320,7 @@ class VideoDetailController extends GetxController
   }
 
   void onReset({bool isStein = false}) {
-    if (isFileSource) {
-      cacheLocalProgress();
-    }
+    cacheLocalProgress();
 
     playedTime = null;
     defaultST = null;

@@ -147,6 +147,9 @@ class _PLVideoPlayerState extends State<PLVideoPlayer>
   /// 进入后台的时刻，用于判断回来时是否需要重开媒体。
   DateTime? _backgroundedAt;
 
+  /// 切走那一刻是否在播，见 [didChangeAppLifecycleState]。
+  bool? _playingWhenLeaving;
+
   StreamSubscription? _brightnessListener;
   void _onBrightnessChanged(double value) {
     if (mounted && _gestureType != .left) {
@@ -255,6 +258,7 @@ class _PLVideoPlayerState extends State<PLVideoPlayer>
   @override
   void initState() {
     super.initState();
+    debugPrint('[player] view initState ${identityHashCode(this)}');
     addObserverMobile(this);
 
     _controlsListener = plPlayerController.showControls.listen(
@@ -339,17 +343,33 @@ class _PLVideoPlayerState extends State<PLVideoPlayer>
   void didChangeAppLifecycleState(AppLifecycleState state) {
     // Keep playing in the PiP window.
     if (Platform.isIOS && IOSPipHelper.isActive) return;
-    debugPrint('[player] lifecycle $state');
+    debugPrint('[player] lifecycle $state ${identityHashCode(this)}');
+    if (state == .inactive) {
+      // 切走时先记下是否在播。`paused` 回调到达时播放器往往已经被别处
+      // （音频焦点丢失等）暂停了，那时再读 `playing` 恒为 false，就再也
+      // 不会在回来时恢复，画面一直冻在暂停帧。
+      _playingWhenLeaving =
+          plPlayerController.videoPlayerController?.state.playing;
+      debugPrint('[player] inactive playing=$_playingWhenLeaving');
+      return;
+    }
     if (const <AppLifecycleState>[.paused, .detached].contains(state)) {
       // 只记第一次，paused 之后再来 detached 不能把计时起点往后推。
       _backgroundedAt ??= DateTime.now();
+      // 进程被回收后页面会重建，先把位置落到本地。
+      widget.videoDetailController?.cacheLocalProgress();
       if (!plPlayerController.continuePlayInBackground.value) {
         final player = plPlayerController.videoPlayerController;
-        if (player != null && player.state.playing) {
+        debugPrint(
+          '[player] bg null=${player == null} playing=${player?.state.playing} '
+          'was=$_playingWhenLeaving',
+        );
+        if (player != null && (_playingWhenLeaving ?? player.state.playing)) {
           _pauseDueToPauseUponEnteringBackgroundMode = true;
           plPlayerController.pause();
         }
       }
+      _playingWhenLeaving = null;
       return;
     }
     if (state != .resumed) return;
@@ -357,12 +377,18 @@ class _PLVideoPlayerState extends State<PLVideoPlayer>
         ? Duration.zero
         : DateTime.now().difference(_backgroundedAt!);
     _backgroundedAt = null;
+    _playingWhenLeaving = null;
     if (_pauseDueToPauseUponEnteringBackgroundMode) {
       _pauseDueToPauseUponEnteringBackgroundMode = false;
       _resumeAfterBackground(away);
       return;
     }
     final player = plPlayerController.videoPlayerController;
+    debugPrint(
+      '[player] fg flag=$_pauseDueToPauseUponEnteringBackgroundMode '
+      'away=${away.inSeconds} playing=${player?.state.playing} '
+      'buffering=${plPlayerController.isBuffering.value}',
+    );
     if (player == null || plPlayerController.playerStatus.isCompleted) return;
     // 还在播，或者后台里卡住了（没在播但在缓冲）：都要重开一次。
     // 只认「在播」的话，后台卡死的播放器回来以后就一直冻着。

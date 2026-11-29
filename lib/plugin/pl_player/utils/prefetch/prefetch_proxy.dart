@@ -118,6 +118,21 @@ class PrefetchProxy {
     // 目录在首次请求时才用；这里先探一次，让注册阶段就能失败并退回直连，
     // 而不是让 mpv 拿到一个必然 404 的地址。
     if (await _ensureDirectory() == null) return null;
+    // 同一地址已有存活会话且配置没变：直接复用。重载时临时文件还留着，
+    // 读端不必等重新下载，缓存也就不会从空开始。
+    final config = PrefetchConfig.fromPrefs();
+    for (final entry in _entries.entries) {
+      if (entry.value.url != url || entry.value.kind != kind) continue;
+      // 会话可能还在建（首个请求刚发出），同样算存活。
+      if (_creating.containsKey(entry.key)) {
+        return _urlFor(server.port, entry.key, url);
+      }
+      if (_sessions[entry.key] case final session?
+          when session.config == config) {
+        debugPrint('[prefetch] reuse $url');
+        return _urlFor(server.port, entry.key, url);
+      }
+    }
     final token = _newToken();
     _entries[token] = _Entry(url, headers, kind);
     _trimEntries();

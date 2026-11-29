@@ -751,11 +751,12 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   /// 返回的 token 列表为空表示没有走代理。token 先记在本地，由调用方在确认
   /// 自己仍是最新一次切换后再提交，避免并发切换互相释放对方的会话。
   Future<(DataSource, List<String>)> _proxySource(DataSource source) async {
-    await _releaseProxy();
     if (_proxyDisabled ||
         isLive ||
         source is! NetworkSource ||
-        Pref.prefetchThreads <= 1) {
+        Pref.prefetchThreads <= 1 ||
+        const bool.fromEnvironment('DIRECT')) {
+      await _releaseProxy();
       return (source, const <String>[]);
     }
     final headers = <String, String>{
@@ -763,6 +764,8 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       'referer': HttpString.baseUrl,
     };
     final tokens = <String>[];
+    // 复用的旧 token：会话和临时文件都留着，重载时读端不用重新下载。
+    final reused = <String>{};
     Future<String?> rewrite(String url, MediaKind kind) async {
       final proxied = await PrefetchProxy.instance.register(
         url: url,
@@ -770,14 +773,20 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
         kind: kind,
       );
       if (proxied == null) return null;
-      tokens.add(_tokenOf(proxied));
+      final token = _tokenOf(proxied);
+      // EDL 里同一地址可能出现多次，复用后拿到的 token 会重复。
+      if (!tokens.contains(token)) tokens.add(token);
+      if (_proxyTokens.contains(token)) reused.add(token);
       return proxied;
     }
 
     Future<(DataSource, List<String>)> fail() async {
       for (final token in tokens) {
-        await PrefetchProxy.instance.release(token);
+        if (!reused.contains(token)) {
+          await PrefetchProxy.instance.release(token);
+        }
       }
+      await _releaseProxy();
       return (source, const <String>[]);
     }
 
@@ -811,6 +820,13 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       // 代理视频配直连音频时，mpv 的 http-proxy 是整条媒体全局的，直连音频
       // 可能还需要系统代理。宁可整组退回原始源，也不要静默丢掉音轨。
       if (audioSource == null) return fail();
+    }
+    // 全部注册成功后才释放没被复用的旧 token。若先释放再注册，重载时旧会话
+    // 和临时文件已经删掉，读端只能从空缓存重新下载，播放到缓存末尾就停住。
+    for (final token in List<String>.of(_proxyTokens)) {
+      if (reused.contains(token)) continue;
+      _proxyTokens.remove(token);
+      await PrefetchProxy.instance.release(token);
     }
     debugPrint('[prefetch] proxied ${tokens.length} url(s)');
     return (
@@ -981,12 +997,17 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       final (playSource, tokens) = await _proxySource(dataSource);
       if (gen != _sourceGen) {
         // 已被后一次切换取代：释放本次注册的 token，且不再碰播放器。
+        // 复用的 token 也一并摘掉释放，免得列表里留下没人管的死 token。
         for (final token in tokens) {
+          _proxyTokens.remove(token);
           await PrefetchProxy.instance.release(token);
         }
         return false;
       }
-      _proxyTokens.addAll(tokens);
+      // 复用的 token 本来就在列表里，别重复登记。
+      for (final token in tokens) {
+        if (!_proxyTokens.contains(token)) _proxyTokens.add(token);
+      }
       _proxied = tokens.isNotEmpty;
       // 配置Player 音轨、字幕等等
       await _createVideoController(gen, playSource, seekTo, volume, rotate);
@@ -1539,6 +1560,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
         await _awaitBuffer(player.state.position);
         if (_instance == null) return;
       }
+      debugPrint('[pl] autoplay cb=${_playCallBack != null}');
       playIfExists();
     }
   }
@@ -1806,6 +1828,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
 
   /// 播放视频
   Future<void> play({bool repeat = false, bool hideControls = true}) async {
+    debugPrint('[pl] play count=$_playerCount null=${_videoPlayerController == null}');
     if (_playerCount == 0) return;
     // 播放时自动隐藏控制条
     if (hideControls) controls = false;
@@ -1815,6 +1838,10 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     }
 
     await _videoPlayerController?.play();
+    debugPrint(
+      '[pl] played playing=${_videoPlayerController?.state.playing} '
+      'buf=${_videoPlayerController?.state.buffering}',
+    );
 
     audioSessionHandler?.setActive(true);
 
@@ -1823,6 +1850,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
 
   /// 暂停播放
   Future<void> pause({bool notify = true, bool isInterrupt = false}) async {
+    debugPrint('[pl] pause notify=$notify interrupt=$isInterrupt');
     await _videoPlayerController?.pause();
     playerStatus = .paused;
 
