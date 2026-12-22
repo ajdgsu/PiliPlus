@@ -1,0 +1,4 @@
+[submodule "macos/skydive-mac-cli"]
+	path = macos/skydive-mac-cli
+	url = https://github.com/ajdgsu/skydive-mac-cli.git
+	branch = skydive-feedback
