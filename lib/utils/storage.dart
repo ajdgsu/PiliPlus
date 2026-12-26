@@ -5,6 +5,7 @@ import 'package:PiliPlus/models/model_owner.dart';
 import 'package:PiliPlus/models/user/danmaku_rule_adapter.dart';
 import 'package:PiliPlus/models/user/info.dart';
 import 'package:PiliPlus/utils/accounts.dart';
+import 'package:PiliPlus/utils/accounts/account.dart';
 import 'package:PiliPlus/utils/accounts/account_adapter.dart';
 import 'package:PiliPlus/utils/accounts/account_type_adapter.dart';
 import 'package:PiliPlus/utils/accounts/cookie_jar_adapter.dart';
@@ -128,6 +129,7 @@ abstract final class GStorage {
   }
 
   static Future<List<void>> close() {
+    LoginAccount.flushRefreshDiagnostics();
     return Future.wait([
       userInfo.close(),
       historyWord.close(),
@@ -141,6 +143,9 @@ abstract final class GStorage {
   }
 
   static Future<List<void>> clear() {
+    for (final account in Accounts.account.values) {
+      account.invalidate();
+    }
     return Future.wait([
       userInfo.clear(),
       historyWord.clear(),

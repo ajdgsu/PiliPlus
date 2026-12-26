@@ -40,6 +40,13 @@ class Request {
     dio.interceptors.add(accountManager);
     Accounts.refresh();
     LoginUtils.setWebCookie();
+    // 必须先装好账号拦截器和主账号映射，再发出刷新请求。
+    for (final account in Accounts.account.values) {
+      if (account.accessKey?.isNotEmpty == true &&
+          account.refresh?.isNotEmpty == true) {
+        unawaited(account.refreshTokenIfNeeded());
+      }
+    }
 
     if (Accounts.main.isLogin) {
       final coin = Pref.userInfoCache?.money;
@@ -159,6 +166,10 @@ class Request {
     final connectionManager = _enableHttp2
         ? ConnectionManager(
             idleTimeout: const Duration(seconds: 15),
+            // 同时声明 http/1.1：只提供 http/1.1 的服务端（RFC 7301 严格实现）
+            // 会抛 DioH2NotSupportedException 并落到 fallbackAdapter，
+            // 否则 TLS 握手阶段就被 no_application_protocol 拒绝。
+            supportedProtocols: const ['h2', 'http/1.1'],
             onClientCreate: enableSystemProxy
                 ? (_, config) => config
                     ..proxy = Uri(
@@ -235,11 +246,23 @@ class Request {
 
     // 日志拦截器 输出请求、响应内容
     if (kDebugMode) {
+      final log = LogInterceptor(
+        request: false,
+        requestHeader: false,
+        responseHeader: false,
+      );
       dio.interceptors.add(
-        LogInterceptor(
-          request: false,
-          requestHeader: false,
-          responseHeader: false,
+        InterceptorsWrapper(
+          onRequest: (options, handler) => options.isAccountRefresh
+              ? handler.next(options)
+              : log.onRequest(options, handler),
+          onResponse: (response, handler) =>
+              response.requestOptions.isAccountRefresh
+              ? handler.next(response)
+              : log.onResponse(response, handler),
+          onError: (error, handler) => error.requestOptions.isAccountRefresh
+              ? handler.next(error)
+              : log.onError(error, handler),
         ),
       );
     }

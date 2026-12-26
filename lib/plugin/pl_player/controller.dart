@@ -27,11 +27,13 @@ import 'package:PiliPlus/plugin/pl_player/models/heart_beat_type.dart';
 import 'package:PiliPlus/plugin/pl_player/models/play_repeat.dart';
 import 'package:PiliPlus/plugin/pl_player/models/play_status.dart';
 import 'package:PiliPlus/plugin/pl_player/models/video_fit_type.dart';
+import 'package:PiliPlus/plugin/pl_player/utils/background_playback.dart';
 import 'package:PiliPlus/plugin/pl_player/utils/danmaku_options.dart';
 import 'package:PiliPlus/plugin/pl_player/utils/prefetch/edl_rewriter.dart';
 import 'package:PiliPlus/plugin/pl_player/utils/prefetch/prefetch_proxy.dart';
 import 'package:PiliPlus/plugin/pl_player/utils/prefetch/prefetch_session.dart';
 import 'package:PiliPlus/plugin/pl_player/utils/fullscreen.dart';
+import 'package:PiliPlus/plugin/pl_player/widgets/screenshot_layout.dart';
 import 'package:PiliPlus/services/service_locator.dart';
 import 'package:PiliPlus/utils/accounts.dart';
 import 'package:PiliPlus/utils/android/android_helper.dart';
@@ -43,6 +45,7 @@ import 'package:PiliPlus/utils/duration_utils.dart';
 import 'package:PiliPlus/utils/extension/box_ext.dart';
 import 'package:PiliPlus/utils/extension/native_geometry_ext.dart';
 import 'package:PiliPlus/utils/feed_back.dart';
+import 'package:PiliPlus/utils/global_data.dart';
 import 'package:PiliPlus/utils/image_utils.dart';
 import 'package:PiliPlus/utils/ios/pip_helper.dart';
 import 'package:PiliPlus/utils/page_utils.dart';
@@ -143,7 +146,15 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   late final RxBool continuePlayInBackground =
       Pref.continuePlayInBackground.obs;
 
-  bool _autoPlay = false;
+  bool _playRequested = false;
+  bool? _openingAutoplay;
+  bool _resetOpening = false;
+  bool get openingSource => _openingAutoplay != null;
+  bool get playbackRequested =>
+      _openingAutoplay ??
+      (_videoPlayerController?.state.playing == true ||
+          playerStatus.isPlaying ||
+          (_playRequested && (isBuffering.value || _endedEarly)));
 
   // 记录历史记录
   int? _aid;
@@ -283,6 +294,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     if (window == null) return;
 
     isDesktopPip = false;
+    isFullScreen.value = false;
     if (showWindowTitleBar) window.titleBarStyle = .normal;
     window
       ..minimumSize = DeviceUtils.desktopMinSize
@@ -298,6 +310,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     if (isFullScreen.value) return;
 
     isDesktopPip = true;
+    isFullScreen.value = true;
 
     _lastWindowBounds = window.bounds;
 
@@ -415,6 +428,8 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
 
   // 弹幕相关配置
   late final enableTapDm = PlatformUtils.isMobile && Pref.enableTapDm;
+  late final enableTwoFingerDoubleTapDm =
+      PlatformUtils.isMobile && Pref.enableTwoFingerDoubleTapDm;
   late RuleFilter filters = Pref.danmakuFilterRule;
   // 关联弹幕控制器
   DanmakuController<DanmakuExtra>? danmakuController;
@@ -888,8 +903,12 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     int? rotate,
     // 退回直连时置 false，避免再次进入代理
     bool allowProxy = true,
+    bool resetBuffer = false,
   }) {
     final gen = ++_sourceGen;
+    _playRequested = false;
+    _openingAutoplay = backgroundPlayback.allowAutoplay(gen, autoplay);
+    _resetOpening = resetBuffer;
     _endedEarly = false;
     _reloadFailures = 0;
     _reloadGaveUp = false;
@@ -901,32 +920,42 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     // 超时后并行推进也不会乱序。
     final next = _loadChain
         .timeout(kLoadChainTimeout, onTimeout: _abortHungOpen)
-        .then(
-          (_) => _setDataSource(
-            gen,
-            dataSource,
-            isLive: isLive,
-            autoplay: autoplay,
-            seekTo: seekTo,
-            speed: speed,
-            width: width,
-            height: height,
-            duration: duration,
-            isVertical: isVertical,
-            aid: aid,
-            bvid: bvid,
-            cid: cid,
-            epid: epid,
-            seasonId: seasonId,
-            pgcType: pgcType,
-            videoType: videoType,
-            onInit: onInit,
-            volume: volume,
-            autoFullScreenFlag: autoFullScreenFlag,
-            rotate: rotate,
-            allowProxy: allowProxy,
-          ),
-        );
+        .then((_) async {
+          // 切后台时若已有 open 在途，串行重开同一源，保留原始起播位置。
+          while (gen == _sourceGen) {
+            final clearBuffer = _resetOpening;
+            _resetOpening = false;
+            final opened = await _setDataSource(
+              gen,
+              dataSource,
+              isLive: isLive,
+              seekTo: seekTo,
+              speed: speed,
+              width: width,
+              height: height,
+              duration: duration,
+              isVertical: isVertical,
+              aid: aid,
+              bvid: bvid,
+              cid: cid,
+              epid: epid,
+              seasonId: seasonId,
+              pgcType: pgcType,
+              videoType: videoType,
+              onInit: onInit,
+              volume: volume,
+              autoFullScreenFlag: autoFullScreenFlag,
+              rotate: rotate,
+              allowProxy: allowProxy,
+              resetBuffer: clearBuffer,
+            );
+            if (gen != _sourceGen) return false;
+            if (opened && _resetOpening && _playerCount > 0) continue;
+            _openingAutoplay = null;
+            return opened;
+          }
+          return false;
+        });
     // 统一成 Future<void>，否则 timeout 的 onTimeout 会按运行时类型做检查。
     _loadChain = next.then<void>((_) {}, onError: (_) {});
     return next;
@@ -936,7 +965,6 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     int gen,
     DataSource dataSource, {
     bool isLive = false,
-    bool autoplay = true,
     Duration? seekTo,
     double speed = 1.0,
     int? width,
@@ -955,6 +983,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     bool autoFullScreenFlag = false,
     int? rotate,
     bool allowProxy = true,
+    bool resetBuffer = false,
   }) async {
     // 排队期间已被后来的切换取代，直接跳过。
     if (gen != _sourceGen) return false;
@@ -965,7 +994,6 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       this.width = width;
       this.height = height;
       this.dataSource = dataSource;
-      _autoPlay = autoplay;
       // 初始化数据加载状态
       dataStatus.value = DataStatus.loading;
       // 初始化全屏方向
@@ -993,6 +1021,12 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
 
       if (_playerCount == 0) {
         return true;
+      }
+      if (resetBuffer) {
+        // 普通重载会复用相同 URL 的预取会话，切后台则要从空缓存开始。
+        if (gen != _sourceGen) return false;
+        await _releaseProxy();
+        if (gen != _sourceGen) return false;
       }
       final (playSource, tokens) = await _proxySource(dataSource);
       if (gen != _sourceGen) {
@@ -1032,8 +1066,8 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
         triggerFullScreen(status: true);
       }
 
-      await _initializePlayer();
-      onInit?.call();
+      if (!_resetOpening) await _initializePlayer(gen);
+      if (gen == _sourceGen && !_resetOpening) onInit?.call();
       return true;
     } catch (err, stackTrace) {
       debugPrint('[player] ds error $err');
@@ -1300,7 +1334,9 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       if (!_isCurrent(player, gen)) return;
       final position = player.state.position;
       if (kDebugMode) {
-        debugPrint('[pl] ensure pos=${position.inMilliseconds} +${_elapsed()}ms');
+        debugPrint(
+          '[pl] ensure pos=${position.inMilliseconds} +${_elapsed()}ms',
+        );
       }
       // 已经到目标就没事；位置离开 0 说明 mpv 在从头播，立刻补一次 seek。
       // 停在 0 多半只是还在 seek/缓冲，再等一会儿，别白做一次重复 seek。
@@ -1341,50 +1377,75 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     final next = _loadChain
         .timeout(kLoadChainTimeout, onTimeout: _abortHungOpen)
         .then((
-      _,
-    ) async {
-      if (gen != _sourceGen) return;
-      final current = _videoPlayerController;
-      if (current == null || current.current.isEmpty) return;
-      await _reopen(current, gen);
-    });
+          _,
+        ) async {
+          if (gen != _sourceGen) return;
+          final current = _videoPlayerController;
+          if (current == null || current.current.isEmpty) return;
+          await _reopen(current, gen);
+        });
     _loadChain = next.then<void>((_) {}, onError: (_) {});
     return next;
   }
 
-  /// 后台回来时整条重建（含视频输出）。只重开媒体常常救不回已经失效的
-  /// 画面/音频输出，表现为冻结或静音。
-  Future<void>? reloadFromScratch() {
-    if (dataSource is FileSource) return null;
-    final ctr = _videoPlayerController;
-    if (ctr == null) return null;
-    final position = ctr.state.position;
-    debugPrint('[player] reloadFromScratch pos=$position');
-    try {
-      return setDataSource(
-        dataSource,
-        isLive: isLive,
-        seekTo: isLive ? null : position,
-        autoplay: true,
-        volume: _volume,
-        allowProxy: !_proxyDisabled,
-        videoType: _videoType,
-        width: width,
-        height: height,
-        isVertical: _isVertical,
-        aid: _aid,
-        bvid: _bvid,
-        cid: cid,
-        epid: _epid,
-        seasonId: _seasonId,
-        pgcType: _pgcType,
-        rotate: _rotate,
-        onInit: _onInit,
-      );
-    } catch (e, st) {
-      debugPrint('[player] reloadFromScratch threw $e\n$st');
-      return null;
+  final backgroundPlayback = BackgroundPlayback();
+
+  Future<void> resumeAfterBackground() async {
+    final gen = _sourceGen;
+    await _loadChain;
+    if (gen == _sourceGen &&
+        dataStatus.loaded &&
+        !backgroundPlayback.isBackground) {
+      await play();
     }
+  }
+
+  /// 切后台时立即重开网络媒体。先取位置，暂停后再读可能已经归零。
+  Future<void> resetBackgroundBuffer(bool autoplay) async {
+    final player = _videoPlayerController;
+    if (openingSource) {
+      final gen = _sourceGen;
+      _openingAutoplay = autoplay;
+      _resetOpening = true;
+      if (!autoplay && player?.state.playing == true) await pause();
+      if (gen != _sourceGen) return;
+      await _loadChain;
+      if (gen == _sourceGen && dataStatus.value == .error) {
+        throw StateError('Background open failed');
+      }
+      return;
+    }
+    if (player == null) return;
+    if (isFileSource || dataStatus.value != .loaded) {
+      if (!autoplay && player.state.playing) await pause();
+      return;
+    }
+    final position = player.state.position;
+    final opened = await setDataSource(
+      dataSource,
+      isLive: isLive,
+      seekTo: isLive ? null : position,
+      autoplay: autoplay,
+      volume: _volume,
+      allowProxy: !_proxyDisabled,
+      resetBuffer: true,
+      videoType: _videoType,
+      width: width,
+      height: height,
+      isVertical: _isVertical,
+      aid: _aid,
+      bvid: _bvid,
+      cid: cid,
+      epid: _epid,
+      seasonId: _seasonId,
+      pgcType: _pgcType,
+      rotate: _rotate,
+      onInit: _onInit,
+    );
+    if (!opened && dataStatus.value == .error) {
+      throw StateError('Background reset failed');
+    }
+    if (opened && !autoplay && !isLive) await _awaitBuffer(position);
   }
 
   Future<void> _reopen(Player ctr, int gen) async {
@@ -1422,7 +1483,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       if (gen != _sourceGen) return;
       await _awaitBuffer(startPos);
       if (gen != _sourceGen) return;
-      await ctr.play();
+      if (backgroundPlayback.canPlayInBackground) await ctr.play();
     } finally {
       _endReopen();
     }
@@ -1542,7 +1603,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   }
 
   // 开始播放
-  Future<void> _initializePlayer() async {
+  Future<void> _initializePlayer(int gen) async {
     if (_instance == null) return;
     // 设置倍速
     if (_videoPlayerController != null) {
@@ -1555,10 +1616,15 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
 
     // 自动播放。先等一点缓冲再开播：刚 open 完缓存是空的，立刻播会撞到
     // 缓存末尾卡住（重载后尤其明显），最多等 kReopenBufferWait。
-    if (_autoPlay) {
+    if (_openingAutoplay == true && gen == _sourceGen && !_resetOpening) {
       if (_videoPlayerController case final player?) {
         await _awaitBuffer(player.state.position);
-        if (_instance == null) return;
+        if (_instance == null ||
+            gen != _sourceGen ||
+            _resetOpening ||
+            _openingAutoplay != true) {
+          return;
+        }
       }
       debugPrint('[pl] autoplay cb=${_playCallBack != null}');
       playIfExists();
@@ -1677,8 +1743,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
 
       /// position
       stream.position.listen((Duration position) {
-        if (kDebugMode &&
-            (_traceCount++ < 10 || _traceCount % 10 == 0)) {
+        if (kDebugMode && (_traceCount++ < 10 || _traceCount % 10 == 0)) {
           debugPrint('[pl] pos=${position.inMilliseconds} +${_elapsed()}ms');
         }
         // 原地重开时 `open` 会先复位成 0，等真正的起点位置再更新。
@@ -1828,8 +1893,11 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
 
   /// 播放视频
   Future<void> play({bool repeat = false, bool hideControls = true}) async {
-    debugPrint('[pl] play count=$_playerCount null=${_videoPlayerController == null}');
+    debugPrint(
+      '[pl] play count=$_playerCount null=${_videoPlayerController == null}',
+    );
     if (_playerCount == 0) return;
+    _playRequested = true;
     // 播放时自动隐藏控制条
     if (hideControls) controls = false;
     // repeat为true，将从头播放
@@ -1851,6 +1919,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   /// 暂停播放
   Future<void> pause({bool notify = true, bool isInterrupt = false}) async {
     debugPrint('[pl] pause notify=$notify interrupt=$isInterrupt');
+    _playRequested = false;
     await _videoPlayerController?.pause();
     playerStatus = .paused;
 
@@ -1989,6 +2058,19 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       videoPlayerController!.state.completed ||
       durationInMilliseconds - positionInMilliseconds <= 50;
 
+  void toggleDanmaku() {
+    final newVal = !enableShowDanmakuAdaptive.value;
+    enableShowDanmakuAdaptive.value = newVal;
+    if (!tempPlayerConf) {
+      setting.put(
+        isLive
+            ? SettingBoxKey.enableShowLiveDanmaku
+            : SettingBoxKey.enableShowDanmaku,
+        newVal,
+      );
+    }
+  }
+
   // 双击播放、暂停
   Future<void> onDoubleTapCenter() async {
     if (!isLive && isCompleted) {
@@ -2078,7 +2160,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   double screenRatio = 0.0;
   bool isManualFS = true;
   late final FullScreenMode mode = Pref.fullScreenMode;
-  late final horizontalScreen = Pref.horizontalScreen;
+  late final horizontalScreen = GlobalData().horizontalScreen;
   late final removeSafeArea = Pref.removeSafeArea;
 
   Future<void>? changeOrientation({
@@ -2445,28 +2527,9 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
             },
             child: GestureDetector(
               onTap: save,
-              child: Align(
-                alignment: Alignment.centerRight,
-                child: Padding(
-                  padding: const EdgeInsets.only(right: 12),
-                  child: ConstrainedBox(
-                    constraints: BoxConstraints(
-                      maxWidth: min(MediaQuery.widthOf(context) / 3, 350),
-                    ),
-                    child: DecoratedBox(
-                      decoration: BoxDecoration(
-                        border: Border.all(
-                          width: 5,
-                          color: ColorScheme.of(context).surface,
-                        ),
-                      ),
-                      child: Padding(
-                        padding: const EdgeInsets.all(5),
-                        child: RawImage(image: image),
-                      ),
-                    ),
-                  ),
-                ),
+              child: ScreenshotLayout(
+                color: ColorScheme.of(context).onInverseSurface,
+                child: RawImage(image: image),
               ),
             ),
           );

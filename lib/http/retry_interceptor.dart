@@ -1,5 +1,7 @@
 import 'dart:async';
 
+import 'package:PiliPlus/utils/accounts/account_manager/account_mgr.dart'
+    show AccountRequest;
 import 'package:dio/dio.dart';
 import 'package:http2/http2.dart';
 
@@ -12,7 +14,10 @@ class RetryInterceptor extends Interceptor {
 
   @override
   void onError(DioException err, ErrorInterceptorHandler handler) {
-    if (err.requestOptions.responseType == ResponseType.stream) {
+    // 超时不能证明服务端未处理，刷新和确认凭据的 POST 不可重放。
+    if (err.requestOptions.responseType == ResponseType.stream ||
+        (err.requestOptions.isAccountRefresh &&
+            err.requestOptions.method == 'POST')) {
       return handler.next(err);
     }
     if (err.response != null) {
